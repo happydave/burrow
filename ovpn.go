@@ -379,10 +379,6 @@ func LoadConfig(path string) (Config, []Ignored, error) {
 	if err != nil {
 		return Config{}, nil, fmt.Errorf("burrow: %w", err)
 	}
-	p, err := parseOVPN(data)
-	if err != nil {
-		return Config{}, nil, err
-	}
 	dir := filepath.Dir(path)
 	rel := func(f string) string {
 		if filepath.IsAbs(f) {
@@ -390,11 +386,64 @@ func LoadConfig(path string) (Config, []Ignored, error) {
 		}
 		return filepath.Join(dir, f)
 	}
-	pool, err := loadCAs(rel(p.ca))
+	return parseConfig(data, func(f string) ([]byte, error) { return readLimited(rel(f)) }, rel)
+}
+
+// ParseConfig is LoadConfig for a configuration already in memory, whose
+// key files are read through open rather than from the local filesystem.
+// open receives each ca, cert and key path exactly as written in the file,
+// and returns that file's contents; errors name the paths as written. The
+// parse and every check are LoadConfig's.
+//
+// A configuration whose paths belong to another machine can be read from
+// where its files really are, by base name:
+//
+//	cfg, ignored, err := burrow.ParseConfig(data, func(p string) ([]byte, error) {
+//		return fs.ReadFile(keys, path.Base(p)) // keys is an fs.FS, os.DirFS("keys") say
+//	})
+//
+// Key material already in memory needs only a map lookup.
+func ParseConfig(data []byte, open func(path string) ([]byte, error)) (Config, []Ignored, error) {
+	if open == nil {
+		return Config{}, nil, errors.New("burrow: ParseConfig needs an open function for the key files")
+	}
+	bounded := func(f string) ([]byte, error) {
+		b, err := open(f)
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("%s: %w", f, err)
+		case len(b) > maxConfigSize:
+			return nil, fmt.Errorf("%s is over %d bytes", f, maxConfigSize)
+		}
+		return b, nil
+	}
+	return parseConfig(data, bounded, func(f string) string { return f })
+}
+
+// parseConfig parses a configuration and loads its key files through
+// open, naming each in errors as name gives it.
+func parseConfig(data []byte, open func(string) ([]byte, error), name func(string) string) (Config, []Ignored, error) {
+	p, err := parseOVPN(data)
 	if err != nil {
 		return Config{}, nil, err
 	}
-	cert, err := loadPair(rel(p.cert), rel(p.key))
+	caPEM, err := open(p.ca)
+	if err != nil {
+		return Config{}, nil, fmt.Errorf("burrow: ca: %w", err)
+	}
+	pool, err := parseCAs(caPEM, name(p.ca))
+	if err != nil {
+		return Config{}, nil, err
+	}
+	certPEM, err := open(p.cert)
+	if err != nil {
+		return Config{}, nil, fmt.Errorf("burrow: cert: %w", err)
+	}
+	keyPEM, err := open(p.key)
+	if err != nil {
+		return Config{}, nil, fmt.Errorf("burrow: key: %w", err)
+	}
+	cert, err := parsePair(certPEM, keyPEM, name(p.cert), name(p.key))
 	if err != nil {
 		return Config{}, nil, err
 	}
@@ -405,11 +454,9 @@ func LoadConfig(path string) (Config, []Ignored, error) {
 	}, p.ignored, nil
 }
 
-func loadCAs(path string) (*x509.CertPool, error) {
-	data, err := readLimited(path)
-	if err != nil {
-		return nil, fmt.Errorf("burrow: ca: %w", err)
-	}
+// parseCAs reads one or more PEM certificates; name is how errors name
+// the file.
+func parseCAs(data []byte, name string) (*x509.CertPool, error) {
 	pool := x509.NewCertPool()
 	n := 0
 	for rest := data; ; {
@@ -423,26 +470,20 @@ func loadCAs(path string) (*x509.CertPool, error) {
 		}
 		c, err := x509.ParseCertificate(b.Bytes)
 		if err != nil {
-			return nil, fmt.Errorf("burrow: ca %s: certificate %d: %w", path, n+1, err)
+			return nil, fmt.Errorf("burrow: ca %s: certificate %d: %w", name, n+1, err)
 		}
 		pool.AddCert(c)
 		n++
 	}
 	if n == 0 {
-		return nil, fmt.Errorf("burrow: ca %s holds no PEM certificate", path)
+		return nil, fmt.Errorf("burrow: ca %s holds no PEM certificate", name)
 	}
 	return pool, nil
 }
 
-func loadPair(certPath, keyPath string) (tls.Certificate, error) {
-	certPEM, err := readLimited(certPath)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("burrow: cert: %w", err)
-	}
-	keyPEM, err := readLimited(keyPath)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("burrow: key: %w", err)
-	}
+// parsePair reads an unencrypted PEM key and its certificate; the names
+// are how errors name the files.
+func parsePair(certPEM, keyPEM []byte, certName, keyName string) (tls.Certificate, error) {
 	for rest := keyPEM; ; {
 		var b *pem.Block
 		b, rest = pem.Decode(rest)
@@ -450,12 +491,12 @@ func loadPair(certPath, keyPath string) (tls.Certificate, error) {
 			break
 		}
 		if b.Type == "ENCRYPTED PRIVATE KEY" || strings.Contains(b.Headers["Proc-Type"], "ENCRYPTED") {
-			return tls.Certificate{}, fmt.Errorf("burrow: key %s is encrypted; burrow reads unencrypted keys only", keyPath)
+			return tls.Certificate{}, fmt.Errorf("burrow: key %s is encrypted; burrow reads unencrypted keys only", keyName)
 		}
 	}
 	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("burrow: cert %s and key %s: %w", certPath, keyPath, err)
+		return tls.Certificate{}, fmt.Errorf("burrow: cert %s and key %s: %w", certName, keyName, err)
 	}
 	return pair, nil
 }

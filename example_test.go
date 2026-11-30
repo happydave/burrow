@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"time"
 
@@ -57,4 +59,21 @@ func ExampleLoadConfig() {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	fmt.Printf("%s", body)
+}
+
+// A configuration whose key paths name another machine's files, read from
+// where the files really are, by base name.
+func ExampleParseConfig() {
+	data, err := os.ReadFile("device/client.ovpn") // says "ca /some/device/path/keys/ca.crt", ...
+	if err != nil {
+		log.Fatal(err)
+	}
+	keys := os.DirFS("device/keys")
+	cfg, _, err := burrow.ParseConfig(data, func(p string) ([]byte, error) {
+		return fs.ReadFile(keys, path.Base(p))
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(len(cfg.Remotes), "remotes")
 }

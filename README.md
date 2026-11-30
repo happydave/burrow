@@ -63,7 +63,8 @@ stack. Its `Events`, `Stats`, `Done` and `Err` report what the tunnel is doing.
   - EXIT on close, when the server pushes `cc-exit`.
 - **Renegotiation from either side,** at the server's interval or burrow's (`RenegInterval`,
   default an hour), and before a key reaches its packet limit. At most two key IDs are live.
-- **Configuration files:** the subset of `.ovpn` the supported profile uses (`LoadConfig`).
+- **Configuration files:** the subset of `.ovpn` the supported profile uses (`LoadConfig`), and
+  `ParseConfig` for a configuration in memory whose key files are read from elsewhere.
   - Host and device directives such as `dev tun` and `daemon` are reported as ignored. `dev tap`,
     a different data plane, is an error.
   - Any other directive, or an honoured one with a value outside the profile, is an error naming

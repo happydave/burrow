@@ -2,17 +2,24 @@ package burrow
 
 import (
 	"bufio"
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"io/fs"
+	"maps"
 	"math/big"
 	"os"
+	"path"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -370,4 +377,122 @@ func FuzzParseOVPN(f *testing.F) {
 			t.Fatal("accepted a profile with no remote")
 		}
 	})
+}
+
+// absoluteTwin is profile.ovpn with its key paths made absolute, as they
+// are on a machine whose files live elsewhere.
+func absoluteTwin(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "profile.ovpn"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := strings.ReplaceAll(string(b), " keys/", " /some/device/path/keys/")
+	if strings.Count(s, "/some/device/path/keys/") != 3 {
+		t.Fatal("the fixture's three key paths were not all rewritten")
+	}
+	return []byte(s)
+}
+
+func TestParseConfigAbsolutePaths(t *testing.T) {
+	rel := fixture(t, "profile.ovpn", pkcs1)
+	keys := os.DirFS(filepath.Join(filepath.Dir(rel), "keys"))
+	want, wantIgnored, err := LoadConfig(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asked []string
+	got, gotIgnored, err := ParseConfig(absoluteTwin(t), func(p string) ([]byte, error) {
+		asked = append(asked, p)
+		return fs.ReadFile(keys, path.Base(p))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"/some/device/path/keys/ca.crt", "/some/device/path/keys/client.crt", "/some/device/path/keys/client.key"}; !slices.Equal(asked, want) {
+		t.Fatalf("open was asked for %q, want the paths as written, %q", asked, want)
+	}
+	if !slices.Equal(got.Remotes, want.Remotes) || !got.RootCAs.Equal(want.RootCAs) {
+		t.Fatalf("remotes or CA pool differ: %q vs %q", got.Remotes, want.Remotes)
+	}
+	if len(got.Certificate.Certificate) != len(want.Certificate.Certificate) || !bytes.Equal(got.Certificate.Certificate[0], want.Certificate.Certificate[0]) {
+		t.Fatal("the certificate chain differs")
+	}
+	gk, ok1 := got.Certificate.PrivateKey.(crypto.Signer)
+	wk, ok2 := want.Certificate.PrivateKey.(crypto.Signer)
+	if !ok1 || !ok2 || !gk.Public().(interface{ Equal(crypto.PublicKey) bool }).Equal(wk.Public()) {
+		t.Fatal("the private key differs")
+	}
+	got.RootCAs, want.RootCAs = nil, nil
+	got.Certificate, want.Certificate = tls.Certificate{}, tls.Certificate{}
+	got.Remotes, want.Remotes = nil, nil
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("the other fields differ:\n got %+v\nwant %+v", got, want)
+	}
+	if !slices.Equal(gotIgnored, wantIgnored) {
+		t.Fatalf("ignored %v, want %v", gotIgnored, wantIgnored)
+	}
+}
+
+func TestParseConfigRefusals(t *testing.T) {
+	dir := t.TempDir()
+	writePKI(t, dir, pkcs1)
+	read := func(name string) []byte {
+		b, err := os.ReadFile(filepath.Join(dir, "keys", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	files := map[string][]byte{"ca": read("ca.crt"), "cert": read("client.crt"), "key": read("client.key")}
+	data := []byte("client\nremote 192.0.2.1 1194\nca /x/ca.pem\ncert /x/c.pem\nkey /x/k.pem\n")
+	from := func(m map[string][]byte) func(string) ([]byte, error) {
+		return func(p string) ([]byte, error) {
+			key := map[string]string{"/x/ca.pem": "ca", "/x/c.pem": "cert", "/x/k.pem": "key"}[p]
+			b, ok := m[key]
+			if !ok {
+				return nil, fs.ErrNotExist
+			}
+			return b, nil
+		}
+	}
+	if _, _, err := ParseConfig(data, from(files)); err != nil {
+		t.Fatalf("the in-memory files: %v", err)
+	}
+	with := func(k string, v []byte) map[string][]byte {
+		m := maps.Clone(files)
+		if v == nil {
+			delete(m, k)
+		} else {
+			m[k] = v
+		}
+		return m
+	}
+	encrypted := pem.EncodeToMemory(&pem.Block{Type: "ENCRYPTED PRIVATE KEY", Bytes: []byte{0x30, 0}})
+	for _, c := range []struct {
+		name string
+		open func(string) ([]byte, error)
+		want []string
+		is   error
+	}{
+		{"nil open", nil, []string{"open function"}, nil},
+		{"a missing CA", from(with("ca", nil)), []string{"burrow: ca: /x/ca.pem"}, fs.ErrNotExist},
+		{"an over-bound key", from(with("key", make([]byte, maxConfigSize+1))), []string{"/x/k.pem", "over"}, nil},
+		{"an encrypted key", from(with("key", encrypted)), []string{"/x/k.pem", "encrypted"}, nil},
+		{"no CA certificate", from(with("ca", []byte("nothing\n"))), []string{"/x/ca.pem", "no PEM certificate"}, nil},
+	} {
+		_, _, err := ParseConfig(data, c.open)
+		if err == nil {
+			t.Errorf("%s: accepted", c.name)
+			continue
+		}
+		for _, w := range c.want {
+			if !strings.Contains(err.Error(), w) {
+				t.Errorf("%s: %q does not name %q", c.name, err, w)
+			}
+		}
+		if c.is != nil && !errors.Is(err, c.is) {
+			t.Errorf("%s: %v does not wrap %v", c.name, err, c.is)
+		}
+	}
 }

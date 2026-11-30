@@ -2,6 +2,14 @@
 
 Versions before 1.0 may change the API.
 
+## Unreleased
+
+### Added
+
+- `ParseConfig`, for a configuration already in memory: it reads the CA, certificate and key through
+  a caller's function, given each path as written, and applies every check `LoadConfig` does.
+  `LoadConfig` is now built on it, with the same results and messages.
+
 ## v0.1.0 (2026-11-30)
 
 The first release. It supports one server profile: UDP, plain control packets, TLS 1.3 with a
