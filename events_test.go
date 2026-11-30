@@ -68,14 +68,15 @@ func TestCountersAndEndedEvents(t *testing.T) {
 	}
 }
 
-// TestMTUBounds (review finding 8): the stack MTU is capped so a sealed
+// TestMTUBounds: the stack MTU is capped so a sealed
 // packet fits the receive bound, and an mssfix that leaves it under 576 is
 // refused before anything is sent.
 func TestMTUBounds(t *testing.T) {
 	if got := stackMTU(Config{MSSFix: -1}, 9000, false); got != maxMTU {
 		t.Fatalf("pushed tun-mtu 9000 with mssfix off: %d, want the cap %d", got, maxMTU)
 	}
-	for _, c := range []Config{{MSSFix: 20}, {MSSFix: 60}, {MSSFix: 600, MSSFixPayload: true}} {
+	// 640 passes over IPv4 (640 − 53 = 587) but not over IPv6 (640 − 73 = 567).
+	for _, c := range []Config{{MSSFix: 20}, {MSSFix: 60}, {MSSFix: 600, MSSFixPayload: true}, {MSSFix: 640}} {
 		c.Remotes, c.RootCAs = []string{"192.0.2.1:1194"}, x509.NewCertPool()
 		if err := c.validate(); err == nil || !strings.Contains(err.Error(), "MSSFix") {
 			t.Errorf("mssfix %d (payload %v): %v, want a refusal", c.MSSFix, c.MSSFixPayload, err)
@@ -83,8 +84,8 @@ func TestMTUBounds(t *testing.T) {
 	}
 }
 
-// TestRawModeMTU (finding 15) and the pushed flags (finding 20), through
-// Connect to the fake server.
+// TestRawModeMTU: raw mode bounds packets by the MTU, and the pushed flags
+// reach the caller, through Connect to the fake server.
 func TestRawModeMTU(t *testing.T) {
 	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -106,7 +107,12 @@ func TestRawModeMTU(t *testing.T) {
 	if err := tn.WritePacket(big[:tn.MTU()]); err != nil {
 		t.Fatalf("a packet at the MTU: %v", err)
 	}
-	if p := tn.Pushed(); !slices.Contains(p.Flags, "cc-exit") {
+	p := tn.Pushed()
+	if !slices.Contains(p.Flags, "cc-exit") {
 		t.Fatalf("pushed flags %q, want cc-exit among them", p.Flags)
+	}
+	p.Flags[0] = "changed by the caller"
+	if tn.Pushed().Flags[0] == "changed by the caller" {
+		t.Fatal("Pushed shares its Flags with the caller")
 	}
 }

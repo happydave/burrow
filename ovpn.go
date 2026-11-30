@@ -308,8 +308,8 @@ func parseOVPN(data []byte) (*profile, error) {
 				return nil, d.errorf("%q is not supported; use mtu or no keyword", d.args[1])
 			}
 			if n > 0 {
-				if m := linkMTU(65535, n, p.mssfixPayload, false); m < minMTU {
-					return nil, d.errorf("%d leaves an MTU of %d, below %d", n, m, minMTU)
+				if m := linkMTU(65535, n, p.mssfixPayload, true); m < minMTU {
+					return nil, d.errorf("%d leaves an MTU of %d over IPv6, below %d", n, m, minMTU)
 				}
 			}
 		case "connect-timeout":

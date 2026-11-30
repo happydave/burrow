@@ -26,11 +26,15 @@ func ExampleLoadConfig() {
 	// Attempts from several processes on one host share a file store, so the
 	// admission guard counts all of them. It lives in this user's own cache
 	// directory, where no other user can create its files first.
-	dir, err := os.UserCacheDir()
+	cache, err := os.UserCacheDir()
 	if err != nil {
 		log.Fatal(err)
 	}
-	cfg.AdmissionStore = burrow.NewFileStore(filepath.Join(dir, "burrow-attempts.json"))
+	dir := filepath.Join(cache, "burrow")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		log.Fatal(err)
+	}
+	cfg.AdmissionStore = burrow.NewFileStore(filepath.Join(dir, "attempts.json"))
 
 	r := burrow.NewRedialer(cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)

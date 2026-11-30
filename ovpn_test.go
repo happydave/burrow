@@ -133,8 +133,8 @@ func lineOf(t *testing.T, path, name string) int {
 	return 0
 }
 
-func TestLoadTargetConfig(t *testing.T) {
-	path := fixture(t, "target.ovpn", pkcs1)
+func TestLoadProfileConfig(t *testing.T) {
+	path := fixture(t, "profile.ovpn", pkcs1)
 	cfg, ignored, err := LoadConfig(path)
 	if err != nil {
 		t.Fatal(err)
@@ -165,8 +165,8 @@ func TestLoadTargetConfig(t *testing.T) {
 	}
 }
 
-func TestLoadTargetOptions(t *testing.T) {
-	cfg, _, err := LoadConfig(fixture(t, "target-options.ovpn", pkcs1))
+func TestLoadProfileOptions(t *testing.T) {
+	cfg, _, err := LoadConfig(fixture(t, "profile-options.ovpn", pkcs1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +297,7 @@ func TestParseSyntax(t *testing.T) {
 
 func TestKeyFormats(t *testing.T) {
 	for _, f := range []keyFormat{pkcs1, pkcs8, sec1} {
-		if _, _, err := LoadConfig(fixture(t, "target.ovpn", f)); err != nil {
+		if _, _, err := LoadConfig(fixture(t, "profile.ovpn", f)); err != nil {
 			t.Errorf("format %d: %v", f, err)
 		}
 	}
@@ -305,7 +305,7 @@ func TestKeyFormats(t *testing.T) {
 
 func TestKeyRefusals(t *testing.T) {
 	t.Run("legacy encrypted PEM", func(t *testing.T) {
-		path := fixture(t, "target.ovpn", pkcs1)
+		path := fixture(t, "profile.ovpn", pkcs1)
 		keyPath := filepath.Join(filepath.Dir(path), "keys", "client.key")
 		b, _ := os.ReadFile(keyPath)
 		blk, _ := pem.Decode(b)
@@ -316,7 +316,7 @@ func TestKeyRefusals(t *testing.T) {
 		}
 	})
 	t.Run("PKCS#8 encrypted", func(t *testing.T) {
-		path := fixture(t, "target.ovpn", pkcs8)
+		path := fixture(t, "profile.ovpn", pkcs8)
 		keyPath := filepath.Join(filepath.Dir(path), "keys", "client.key")
 		write(t, keyPath, pem.EncodeToMemory(&pem.Block{Type: "ENCRYPTED PRIVATE KEY", Bytes: []byte{0x30, 0}}))
 		if _, _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "encrypted") {
@@ -324,7 +324,7 @@ func TestKeyRefusals(t *testing.T) {
 		}
 	})
 	t.Run("no CA certificate", func(t *testing.T) {
-		path := fixture(t, "target.ovpn", pkcs1)
+		path := fixture(t, "profile.ovpn", pkcs1)
 		caPath := filepath.Join(filepath.Dir(path), "keys", "ca.crt")
 		write(t, caPath, []byte("not a certificate\n"))
 		if _, _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), caPath) {
@@ -332,7 +332,7 @@ func TestKeyRefusals(t *testing.T) {
 		}
 	})
 	t.Run("key for another certificate", func(t *testing.T) {
-		path := fixture(t, "target.ovpn", pkcs1)
+		path := fixture(t, "profile.ovpn", pkcs1)
 		other := t.TempDir()
 		writePKI(t, other, pkcs1)
 		b, _ := os.ReadFile(filepath.Join(other, "keys", "client.key"))
@@ -342,7 +342,7 @@ func TestKeyRefusals(t *testing.T) {
 		}
 	})
 	t.Run("relative paths resolve beside the file", func(t *testing.T) {
-		path := fixture(t, "target.ovpn", pkcs1)
+		path := fixture(t, "profile.ovpn", pkcs1)
 		t.Chdir(t.TempDir())
 		if _, _, err := LoadConfig(path); err != nil {
 			t.Fatalf("from another working directory: %v", err)
@@ -351,7 +351,7 @@ func TestKeyRefusals(t *testing.T) {
 }
 
 func FuzzParseOVPN(f *testing.F) {
-	for _, name := range []string{"target.ovpn", "target-options.ovpn"} {
+	for _, name := range []string{"profile.ovpn", "profile-options.ovpn"} {
 		b, err := os.ReadFile(filepath.Join("testdata", name))
 		if err != nil {
 			f.Fatal(err)

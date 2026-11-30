@@ -9,7 +9,7 @@ short cited fragments; byte layouts are restated in our own notation.
 
 **Items** are the first release's work plan, by number: 1 repository bootstrap, 2 these notes, 3 the
 interop harness, 4 the packet codec and reliability layer, 5 TLS, key method 2 and push, 6 the data
-channel, 7 the admission guard, 8 a live check, 9 the network stack and public API, 10 the
+channel, 7 the admission guard, 8 (no change to this repository), 9 the network stack and public API, 10 the
 configuration loader and failover, 11 renegotiation, 12 the release check. "The design" is that
 plan's design document, which is not published.
 
@@ -390,7 +390,7 @@ The spike received, after the `PUSH_REPLY,` prefix:
 (S). So each option is a directive name followed by space-separated arguments, and options are joined
 by commas. *Confirmed* (D and S).
 
-**8.3 Options in the target push, and their value forms.**
+**8.3 Options in the supported profile's push, and their value forms.**
 
 | Option | Form | Source |
 |---|---|---|
@@ -399,7 +399,7 @@ by commas. *Confirmed* (D and S).
 | `ping N`, `ping-restart N` | decimal seconds | Man `--keepalive` (the server pushes `ping 10`, `ping-restart 60` for `keepalive 10 60`). *Confirmed* (S). |
 | `cipher NAME` | the chosen data cipher | M "Negotiating cipher"; Man "Data channel cipher negotiation". *Confirmed* (S). |
 | `key-derivation tls-ekm` | without bit 7 | 7.4. *Confirmed.* |
-| `protocol-flags F …` | with bit 7; space-separated flags | D §9.2 protocol-flags; the target server, as reported to us: `protocol-flags cc-exit tls-ekm dyn-tls-crypt`. *Supported.* |
+| `protocol-flags F …` | with bit 7; space-separated flags | D §9.2 protocol-flags; a server answering a client that advertises dynamic tls-crypt, as a stock 2.7 client does (O13): `protocol-flags cc-exit tls-ekm dyn-tls-crypt`. *Supported.* |
 | `peer-id N` | *Hypothesis:* decimal integer, 24-bit range | the draft says the client must use it [D §7.3.1] but gives no value form; the `ID=` peer-info form is hex [D §6.8], a different mechanism. **To observe** in item 5. |
 | `comp-lzo no` | — | section 13. *Confirmed* (S). |
 | `tun-mtu N` | decimal | Man `--tun-mtu`. The spike's push had none. *Hypothesis:* the server pushes `tun-mtu` only to clients that send `IV_MTU` [Man `IV_MTU`]; burrow sends none, so expects none and uses 1500 (design, MTU). **To observe** in item 5. |
@@ -440,7 +440,7 @@ honoured or recorded lists and whose name begins with `push-`. The design itself
 "push-continuation", so a marker of that name is caught without assuming its arguments. Also treat a
 second PUSH_REPLY on the same key ID as fatal.
 
-**8.6 Bounds.** The design requires a fixed bound on a PUSH_REPLY. The target push is about 150 bytes.
+**8.6 Bounds.** The design requires a fixed bound on a PUSH_REPLY. The supported profile's push is about 150 bytes.
 Recommendation: 64 KiB total for an assembled push, 16 KiB per message (one TLS record cannot exceed
 that anyway; RFC 8446 §5.1 caps plaintext records at 2^14 bytes).
 
@@ -601,8 +601,8 @@ out-of-order one starts its t-second clock no later than that.
 **13.1 `comp-lzo no`: one marker byte.** With compression framing on and compression off, every data
 payload starts with one byte naming the method; the no-compression value is `0xFA`. [M "Data
 channel": "0xFA for the null compression"] *Supported* (miragevpn-spec gives the value). The man page
-says `comp-lzo` "may add 1 additional byte per packet" [Man `--comp-lzo`] and the target profile
-reports the byte, which agrees on the size but not the value. **To observe** in item 6, by decrypting
+says `comp-lzo` "may add 1 additional byte per packet" [Man `--comp-lzo`], which agrees on the size; the value comes from
+miragevpn-spec. **To observe** in item 6, by decrypting
 the harness server's packets; the byte sits at plaintext offset 0.
 
 - **Send:** `0xFA` followed by the IP packet.
@@ -614,9 +614,9 @@ the harness server's packets; the byte sits at plaintext offset 0.
 - `comp-noadapt` has no effect in current versions. [Man `--comp-noadapt`] *Supported.* burrow accepts
   it as a no-op.
 
-**13.2 When the marker applies.** Framing is on when `comp-lzo` is configured or pushed. The target
-client configuration has `comp-lzo no` and the server pushes `comp-lzo no` (S), so the marker is on for
-every data packet of the profile. *Confirmed* (configuration file and S). *Hypothesis:* the keepalive
+**13.2 When the marker applies.** Framing is on when `comp-lzo` is configured or pushed. The supported
+profile's client configuration has `comp-lzo no`, and the harness server pushes `comp-lzo no` (S), so
+the marker is on for every data packet of the profile. *Confirmed* (configuration and S). *Hypothesis:* the keepalive
 payload also carries the marker; **To observe** with 14.1.
 
 **13.3 `compress stub`.** Compression off, framing on, with "one extra framing byte" like the other
@@ -630,7 +630,7 @@ compressed frame's header reads as IP version 5 in a tun setup. So stub-v2 is es
 compression and no framing. [Man `--compress`] *Supported* (man page prose only). *Hypothesis* for the
 wire: send the bare IP packet; on receive, deliver packets whose first nibble is 4 or 6 and drop
 others. **Recommendation:** fatal in the first release. The source is prose, not a byte-level
-definition, and the target pushes `comp-lzo no`. **To observe** before honouring it: harness server
+definition, and the supported profile pushes `comp-lzo no`. **To observe** before honouring it: harness server
 with `compress stub-v2`, decrypt.
 
 **13.5 Advertising compression support.** The stock client announces its compression framings with
@@ -779,7 +779,8 @@ not re-run on a soft reset, so a renegotiation cannot be refused by it.
 control channel when both sides support it: bit 7 advertised and `cc-exit` pushed. With EXIT, the
 server closes the client instance at once instead of timing it out. [Man `--explicit-exit-notify`; D
 §9.2 (`cc-exit`); D §8.8] *Supported.* The stock client sends no exit notification unless configured
-to [Man `--explicit-exit-notify`]; burrow always sends one (design). *Hypothesis:* EXIT goes under the
+to [Man `--explicit-exit-notify`]. burrow sends one on close when `cc-exit` was pushed, and when it
+abandons a handshake after TLS (the server frees the session, O12). *Hypothesis:* EXIT goes under the
 active key ID's TLS session. **Observed** (item 11): EXIT sent on the active key after renegotiations
 (keys 2 and 4) is logged by both servers as received, as in O12. *Confirmed.* **To observe** in item 5: the server log shows the session freed on
 EXIT.
@@ -828,7 +829,7 @@ packets up to 2048 bytes of UDP payload. *Recommendation.*
 
 - With the `mtu` keyword (the default `1492 mtu`), the limit is the outer packet including the IP and
   UDP headers.
-- Without it (the target configuration's optional `mssfix 1410`), the limit is the UDP payload, the OpenVPN packet,
+- Without it (for example `mssfix 1410`), the limit is the UDP payload, the OpenVPN packet,
   excluding the UDP header. The outer IP packet is then up to 28 (IPv4) or 48 (IPv6) bytes larger.
 - `0` disables it; `fixed` limits the inner IP packets to the given size directly (IPv4 MSS = value −
   40, IPv6 = value − 60).
@@ -878,10 +879,9 @@ checks:
 - that extension has digitalSignature set; reject if not.
 
 *Hypothesis* that OpenSSL under OpenVPN enforces the digitalSignature rule in TLS 1.3; burrow enforces
-it regardless, as RFC 8446 requires it. Evidence that the target server's certificate passes: the target's own
-clients use `remote-cert-tls server` and connect, so the certificate has the keyUsage extension
-(*Supported*, from the target profile's client configuration). That the bit is set is confirmed only
-by the live check. **Two tests to add** beside the design's four: a leaf from the right CA with
+it regardless, as RFC 8446 requires it. A server certificate made for `remote-cert-tls server`
+clients carries the extension; one without it is refused with a message naming the check. **Two
+tests to add** beside the design's four: a leaf from the right CA with
 serverAuth but no keyUsage extension is rejected; one with keyUsage lacking digitalSignature is
 rejected. Each has a negative control.
 

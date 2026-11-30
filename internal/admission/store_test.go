@@ -169,7 +169,7 @@ func TestFileStorePrunesByItsClock(t *testing.T) {
 	}
 }
 
-// TestFileStoreClampsAndPrunes (review finding 14): a record dated after
+// TestFileStoreClampsAndPrunes: a record dated after
 // the store's clock is brought to it, and a pending record ages out like
 // any other.
 func TestFileStoreClampsAndPrunes(t *testing.T) {
@@ -191,7 +191,7 @@ func TestFileStoreClampsAndPrunes(t *testing.T) {
 	}
 }
 
-// TestMemoryStorePrunes (finding 22).
+// TestMemoryStorePrunes: records older than a day are dropped on reserve.
 func TestMemoryStorePrunes(t *testing.T) {
 	m := &Memory{}
 	if _, err := m.Reserve("d", "r", DefaultPolicy, now.Add(-25*time.Hour)); err != nil {

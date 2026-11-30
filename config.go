@@ -16,7 +16,7 @@ import (
 )
 
 // Version is burrow's version, sent to servers as IV_VER=burrow-<Version>.
-const Version = "0.0.0-dev"
+const Version = "0.1.0"
 
 // Config is everything a connection needs.
 type Config struct {
@@ -113,8 +113,10 @@ func (c Config) validate() error {
 		return errors.New("burrow: Config.Remotes is empty")
 	case c.RootCAs == nil:
 		return errors.New("burrow: Config.RootCAs is nil; the server's certificate cannot be verified")
-	case c.MSSFix > 0 && stackMTU(c, 0, false) < minMTU:
-		return fmt.Errorf("burrow: Config.MSSFix %d leaves an MTU of %d, below %d", c.MSSFix, stackMTU(c, 0, false), minMTU)
+	case c.MSSFix > 0 && stackMTU(c, 0, true) < minMTU:
+		// IPv6's larger header makes it the stricter bound, so a value
+		// that passes holds over either family.
+		return fmt.Errorf("burrow: Config.MSSFix %d leaves an MTU of %d over IPv6, below %d", c.MSSFix, stackMTU(c, 0, true), minMTU)
 	case c.TunMTU != 0 && (c.TunMTU < 576 || c.TunMTU > 65535):
 		return errors.New("burrow: Config.TunMTU must be from 576 to 65535")
 	case c.PushTimeout < 0 || c.HandshakeWindow < 0 || c.ConnectTimeout < 0 || c.ConnectRetry < 0 || c.ConnectRetryCap < 0:

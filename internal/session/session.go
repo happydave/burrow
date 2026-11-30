@@ -93,6 +93,9 @@ type Session struct {
 	msgs       chan message
 	seenLink   link.Stats // the driver's last look at the link's drops
 
+	handshakeStage atomic.Value   // the api.Stage last entered
+	workers        sync.WaitGroup // readers, the monitor and negotiations
+
 	dropEventsMu     sync.Mutex
 	dropEventsSecond int64
 	dropEvents       map[string]int
@@ -275,9 +278,22 @@ func (s *Session) drive() {
 			s.route(b)
 		case <-linkDone:
 			// The reader has stopped on an error it cannot get past: the
-			// session cannot receive, so it ends with the cause.
+			// session cannot receive, so it ends with the cause, at the
+			// stage it had reached. After the hard reset that is an
+			// answered attempt: no failover, and the guard counts it.
 			linkDone = nil
-			s.end(fail(s.currentStage(), api.KindUnreachable, fmt.Errorf("link: %w", s.lk.Err())))
+			cause := s.lk.Err()
+			if cause == nil {
+				cause = errors.New("the reader stopped")
+			}
+			s.end(fail(s.currentStage(), api.KindUnreachable, fmt.Errorf("link: %w", cause)))
+			// A handshake blocked on its TLS session returns now, rather
+			// than at the handshake window.
+			s.keyMu.Lock()
+			for _, k := range s.keys {
+				k.conn.Close()
+			}
+			s.keyMu.Unlock()
 		case <-s.kick:
 		case <-timer.C():
 		}
@@ -346,13 +362,23 @@ func (s *Session) fromServer(c wire.Control) bool {
 	return c.Session == s.serverSession && (len(c.Acks) == 0 || c.PeerSession == s.own)
 }
 
-// currentStage is the stage events report from the driver: established
-// once the push is done, the handshake before.
+// currentStage is the stage the driver reports: established once the push
+// is done, before that the handshake stage reached. It runs on the driver,
+// which owns k0.resetOnce.
 func (s *Session) currentStage() api.Stage {
 	if s.established.Load() {
 		return api.StageEstablished
 	}
-	return api.StageHardReset
+	st, _ := s.handshakeStage.Load().(api.Stage)
+	if s.k0.resetOnce && (st == "" || st == api.StageLink || st == api.StageHardReset) {
+		// The server has answered: the handshake is in TLS from here,
+		// whether or not the connect goroutine has said so yet.
+		return api.StageTLS
+	}
+	if st == "" {
+		return api.StageLink
+	}
+	return st
 }
 
 // linkDrops reports datagrams the link dropped since the driver last
@@ -404,7 +430,17 @@ func (s *Session) route(b []byte) {
 }
 
 func (s *Session) stage(st api.Stage) {
+	s.handshakeStage.Store(st)
 	s.event(api.Event{Kind: api.EventStageEntered, Stage: st})
+}
+
+// spawn runs f on a goroutine that teardown waits for.
+func (s *Session) spawn(f func()) {
+	s.workers.Add(1)
+	go func() {
+		defer s.workers.Done()
+		f()
+	}()
 }
 
 func (s *Session) done(st api.Stage) {
@@ -492,7 +528,7 @@ func (s *Session) handshake(ctx context.Context) error {
 	if err := s.k0.conn.SetDeadline(time.Time{}); err != nil {
 		return fail(api.StageEstablished, api.KindInternalFailure, err)
 	}
-	go s.monitor()
+	s.spawn(s.monitor)
 	return nil
 }
 
@@ -508,7 +544,7 @@ func (s *Session) keyExchange() error {
 	}
 	s.ServerKeyLength, s.ServerKeyPreMaster = km.length, km.preMaster
 	s.done(api.StageKeyExchange)
-	go s.readMessages(s.k0)
+	s.spawn(func() { s.readMessages(s.k0) })
 	return nil
 }
 
@@ -804,15 +840,20 @@ func (s *Session) teardown() {
 		k.conn.Close()
 	}
 	<-s.driverDone
+	// Every reader and negotiation returns once its connection is closed;
+	// after that no goroutine uses a key's TLS session.
+	s.workers.Wait()
 	s.keyMu.Lock()
 	for _, k := range s.keys {
 		k.wipe()
+		k.tc = nil
 	}
+	s.k0.tc = nil
 	s.keyMu.Unlock()
 	clear(s.EKM)
-	// The connection state holds the exporter, which could derive the
-	// zeroed keys again. What the tls.Conn values keep inside crypto/tls
-	// is out of reach.
+	// The connection state and the tls.Conn values hold the exporter,
+	// which could derive the zeroed keys again; none stays reachable from
+	// the session. What crypto/tls itself may have copied is out of reach.
 	s.TLS = tls.ConnectionState{}
 	s.lk.Close()
 }

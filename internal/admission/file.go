@@ -45,7 +45,7 @@ func (f *File) locked(fn func(records []Record) ([]Record, error)) error {
 		return err
 	default:
 		if err := json.Unmarshal(data, &records); err != nil {
-			return fmt.Errorf("admission: %s is not a valid history: %w", f.Path, err)
+			return fmt.Errorf("%w: %s: %w", ErrCorruptHistory, f.Path, err)
 		}
 	}
 	out, err := fn(records)

@@ -280,7 +280,7 @@ func (s *Session) startNegotiationLocked(id uint8, initiator bool) *key {
 		side = "burrow"
 	}
 	s.event(api.Event{Kind: api.EventRenegotiationStarted, Stage: api.StageRenegotiation, KeyID: id, Reason: fmt.Sprintf("key %d, started by %s", id, side)})
-	go s.negotiate(k)
+	s.spawn(func() { s.negotiate(k) })
 	s.wake()
 	return k
 }
@@ -368,7 +368,7 @@ func (s *Session) renegotiate(k *key) error {
 	s.keyMu.Unlock()
 	s.renegotiations.Add(1)
 	s.event(api.Event{Kind: api.EventRenegotiationFinished, Stage: api.StageRenegotiation, KeyID: k.id})
-	go s.readMessages(k)
+	s.spawn(func() { s.readMessages(k) })
 	s.wake()
 	return nil
 }

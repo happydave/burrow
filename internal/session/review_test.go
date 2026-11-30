@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/happydave/burrow/internal/admission"
 	"github.com/happydave/burrow/internal/api"
 	"github.com/happydave/burrow/internal/clock"
 	"github.com/happydave/burrow/internal/datachan"
@@ -19,9 +20,9 @@ import (
 	"github.com/happydave/burrow/internal/wire"
 )
 
-// Tests for the fixes from the independent review (WI 2769's findings).
+// Tests for the fixes from an independent review of the first release.
 
-// TestForgedSoftResetChangesNothing (finding 1): a soft reset with a wrong
+// TestForgedSoftResetChangesNothing: a soft reset with a wrong
 // session ID, or a wrong peer session ID beside ACKs, starts no
 // negotiation and touches no key; a genuine one still does.
 func TestForgedSoftResetChangesNothing(t *testing.T) {
@@ -91,7 +92,7 @@ func (d *connDialer) DialContext(ctx context.Context, network, address string) (
 	return fc, nil
 }
 
-// TestLinkErrors (finding 2): an ICMP-derived read error leaves the session
+// TestLinkErrors: an ICMP-derived read error leaves the session
 // up; any other read error ends it at once, with the cause.
 func TestLinkErrors(t *testing.T) {
 	for _, c := range []struct {
@@ -145,7 +146,7 @@ type countingClock struct {
 
 func (c *countingClock) Now() time.Time { c.n.Add(1); return c.Clock.Now() }
 
-// TestNoBusyLoopAfterExpiry (finding 3): once the keepalive has expired,
+// TestNoBusyLoopAfterExpiry: once the keepalive has expired,
 // the driver waits instead of spinning.
 func TestNoBusyLoopAfterExpiry(t *testing.T) {
 	clk := &countingClock{Clock: clock.Real()}
@@ -172,7 +173,7 @@ func TestNoBusyLoopAfterExpiry(t *testing.T) {
 	}
 }
 
-// TestHaltKind (finding 5): HALT ends with its own kind.
+// TestHaltKind: HALT ends with its own kind.
 func TestHaltKind(t *testing.T) {
 	s := &Session{}
 	if err := s.endFailure(api.StageEstablished, serverEnd("HALT")); !errors.Is(err, api.KindHalted) {
@@ -183,7 +184,7 @@ func TestHaltKind(t *testing.T) {
 	}
 }
 
-// TestTLS12Refused (finding 6): a server offering only TLS 1.2 fails at the
+// TestTLS12Refused: a server offering only TLS 1.2 fails at the
 // TLS stage.
 func TestTLS12Refused(t *testing.T) {
 	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push, TLS12Only: true})
@@ -194,7 +195,8 @@ func TestTLS12Refused(t *testing.T) {
 	}
 }
 
-// TestPushPastTheWindowIsNotAdmitted (finding 7).
+// TestPushPastTheWindowIsNotAdmitted: a push cut off by the handshake window
+// is "not admitted", not "closed by server".
 func TestPushPastTheWindowIsNotAdmitted(t *testing.T) {
 	srv := fakeserver.StartSilent(t)
 	cfg := silentConfig(srv)
@@ -205,7 +207,7 @@ func TestPushPastTheWindowIsNotAdmitted(t *testing.T) {
 	}
 }
 
-// TestExitOnlyWithCCExit (finding 12): Close sends EXIT only to a server
+// TestExitOnlyWithCCExit: Close sends EXIT only to a server
 // that pushed cc-exit.
 func TestExitOnlyWithCCExit(t *testing.T) {
 	push := strings.Replace(fakeserver.Push, "protocol-flags cc-exit tls-ekm", "protocol-flags tls-ekm", 1)
@@ -221,7 +223,7 @@ func TestExitOnlyWithCCExit(t *testing.T) {
 	}
 }
 
-// TestDropEventsAreRateLimited (finding 23): 100 replays give at most the
+// TestDropEventsAreRateLimited: 100 replays give at most the
 // second's allowance of events, and all 100 are counted.
 func TestDropEventsAreRateLimited(t *testing.T) {
 	ekm := make([]byte, 256)
@@ -252,7 +254,7 @@ func TestDropEventsAreRateLimited(t *testing.T) {
 	}
 }
 
-// TestCrossingSoftResets (finding 17): burrow and the server each send a
+// TestCrossingSoftResets: burrow and the server each send a
 // soft reset for key 1 before either has seen the other's. Each takes the
 // other's as its answer (spec notes 15.8, rule 2), and one negotiation
 // reaches key 1.
@@ -267,4 +269,58 @@ func TestCrossingSoftResets(t *testing.T) {
 		t.Fatalf("%d negotiations started, want 1", n)
 	}
 	r.echoes(t, 2, 0)
+}
+
+// afterReads fails every Read after the first n.
+type afterReads struct {
+	net.Conn
+	n   atomic.Int64
+	err error
+}
+
+func (c *afterReads) Read(b []byte) (int, error) {
+	if c.n.Add(-1) < 0 {
+		return 0, c.err
+	}
+	return c.Conn.Read(b)
+}
+
+type afterReadsDialer struct {
+	n   int64
+	err error
+}
+
+func (d afterReadsDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	var nd net.Dialer
+	c, err := nd.DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	ar := &afterReads{Conn: c, err: d.err}
+	ar.n.Store(d.n)
+	return ar, nil
+}
+
+// TestLinkFailsAfterTheReset: a link that fails
+// once the server has answered the hard reset ends the attempt at once, at
+// the stage reached, not at the hard reset: so no failover, and the guard
+// counts it.
+func TestLinkFailsAfterTheReset(t *testing.T) {
+	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
+	start := time.Now()
+	_, err := Connect(context.Background(), Config{Remote: srv.Addr(), CAs: srv.Pool, Version: "test",
+		HandshakeWindow: 5 * time.Second, Dialer: afterReadsDialer{n: 1, err: errors.New("socket gone")}})
+	var e *api.Error
+	if !errors.As(err, &e) || !errors.Is(err, api.KindUnreachable) || !strings.Contains(err.Error(), "socket gone") {
+		t.Fatalf("err %v, want unreachable naming the link's cause", err)
+	}
+	if e.Stage == api.StageLink || e.Stage == api.StageHardReset {
+		t.Fatalf("reported at %q: the server had answered the hard reset", e.Stage)
+	}
+	if got := admission.Classify(err); got != admission.Refused {
+		t.Fatalf("classified %s, want refused: an answered attempt counts", got)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("took %v; the link failed at once, and the window is 5 s", d)
+	}
 }

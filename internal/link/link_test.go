@@ -3,8 +3,11 @@ package link
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -155,5 +158,47 @@ func TestInjectedDialer(t *testing.T) {
 	defer d.mu.Unlock()
 	if len(d.addrs) != 1 || d.addrs[0] != "udp "+pc.LocalAddr().String() {
 		t.Fatalf("dialer saw %v", d.addrs)
+	}
+}
+
+// resetConn returns ECONNRESET from every Read until it is closed.
+type resetConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *resetConn) Read([]byte) (int, error) {
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	return 0, syscall.ECONNRESET
+}
+
+func (c *resetConn) Close() error { c.closed.Store(true); return c.Conn.Close() }
+
+type resetDialer struct{}
+
+func (resetDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	var d net.Dialer
+	c, err := d.DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return &resetConn{Conn: c}, nil
+}
+
+// TestTransientRunIsBounded: a socket that returns a transient error on
+// every read does not spin the reader for ever; it stops with the error
+// after maxTransients in a row.
+func TestTransientRunIsBounded(t *testing.T) {
+	pc := peer(t)
+	l := dial(t, resetDialer{}, pc.LocalAddr().String())
+	select {
+	case <-l.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reader is still spinning on transient errors")
+	}
+	if err := l.Err(); !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("Err %v, want the transient error that ran on", err)
 	}
 }

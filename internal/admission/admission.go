@@ -58,8 +58,8 @@ type Policy struct {
 // a server that bans an address after five rejected connects an hour.
 var DefaultPolicy = Policy{Limit: 3, Window: time.Hour}
 
-// LivePolicy is the live check's: two attempts in total (decision of
-// 2026-11-24).
+// LivePolicy allows two attempts in a day, established ones included: for
+// a one-off check that must not repeat itself.
 var LivePolicy = Policy{Limit: 2, Window: 24 * time.Hour, CountEstablished: true}
 
 // Record is one attempt in a domain's history.
@@ -119,6 +119,11 @@ type Store interface {
 
 // ErrRefused is returned by Reserve when the policy forbids another attempt.
 var ErrRefused = errors.New("admission: attempt refused by policy")
+
+// ErrCorruptHistory is returned by the file store for a history file it
+// cannot parse. Attempts are refused until the file is repaired or
+// removed, since ignoring it would undercount.
+var ErrCorruptHistory = errors.New("admission: the history file is not valid")
 
 // ErrFileStoreUnsupported is returned by the file store where flock is not
 // available.

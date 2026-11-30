@@ -47,7 +47,7 @@ type Options struct {
 	TLS12Only bool
 }
 
-// Push is a PUSH_REPLY in the target profile's shape (spec notes O9).
+// Push is a PUSH_REPLY in the supported profile's shape (spec notes O9).
 const Push = "PUSH_REPLY,ping 10,ping-restart 60,ifconfig 10.88.0.4 10.88.0.1,peer-id 0,cipher AES-256-GCM,protocol-flags cc-exit tls-ekm"
 
 // Server is a fake server on a loopback port.

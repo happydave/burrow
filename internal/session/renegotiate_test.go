@@ -422,7 +422,13 @@ func TestCloseWipesKeys(t *testing.T) {
 	if _, err := r.s.seal([]byte{0xfa, 0x45}); !errors.Is(err, api.KindInternalFailure) {
 		t.Fatalf("sealing with a wiped key: %v, want internal failure (not the packet-ID limit)", err)
 	}
+	if r.s.k0.tc != nil {
+		t.Fatal("the first key's TLS session, which can export its keys again, survived Close")
+	}
 	for _, k := range keys {
+		if k.tc != nil {
+			t.Fatalf("key %d's TLS session survived Close", k.id)
+		}
 		if !allZero(k.ekm) {
 			t.Fatalf("key %d's EKM block survived Close", k.id)
 		}

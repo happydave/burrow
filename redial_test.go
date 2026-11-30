@@ -3,6 +3,8 @@ package burrow
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"syscall"
 	"testing"
 	"time"
 
@@ -104,12 +106,17 @@ func TestRedialerStopsOnPermanent(t *testing.T) {
 	if _, err := s.r.Next(context.Background()); err != nil || s.calls != 2 {
 		t.Fatalf("a policy refusal is retried: %v after %d calls", err, s.calls)
 	}
-	for _, cause := range []error{admission.ErrFileStoreUnsupported, errors.New("corrupt history")} {
+	for _, cause := range []error{admission.ErrFileStoreUnsupported, admission.ErrCorruptHistory, fs.ErrNotExist, fs.ErrPermission} {
 		broken := &Error{Stage: StageLink, Kind: KindAdmissionRefused, Err: cause}
 		s := newScripted(broken, nil)
 		if _, err := s.r.Next(context.Background()); !errors.Is(err, KindAdmissionRefused) || s.calls != 1 {
 			t.Fatalf("a store that cannot work (%v) is retried: %v after %d calls", cause, err, s.calls)
 		}
+	}
+	// An I/O error may pass, so it is retried.
+	io := newScripted(&Error{Stage: StageLink, Kind: KindAdmissionRefused, Err: syscall.EIO}, nil)
+	if _, err := io.r.Next(context.Background()); err != nil || io.calls != 2 {
+		t.Fatalf("a store I/O error is not retried: %v after %d calls", err, io.calls)
 	}
 	halt := &Error{Stage: StagePush, Kind: KindHalted}
 	hs := newScripted(halt)

@@ -5,16 +5,17 @@ No target is set; these are reference figures.
 
 ## Conditions
 
-- **Date:** 2026-11-24. The code measured differs from the first published commit only in the file
-  store (its platform split and pruning clock), comments and documentation, all outside the
-  measured path: the measurements use the in-memory store.
+- **Date and code:** 2026-11-24, on the code as it stood that day, before v0.1.0. Since then the session's
+  packet handling has gained drop-event rate limiting, monotonic keepalive times and more counters.
+  The cipher, framing and network stack are unchanged. These figures have not been re-measured for
+  v0.1.0.
 - **Host:** a test machine, an AMD Ryzen 9 9950X3D (16 cores, 32 threads), Linux 7.0.0, Go 1.27.1. The tests
   were pinned to cores 0–7 with `GOMAXPROCS=8`, with nothing else scheduled on them. The 1-minute load average
   was 0.24 to 1.20 before each run, and the tests refuse to start above 2.
 - **Path:** the harness's rootless podman pod on one host, so the network is loopback. The client
   runs in its device-less container through the public API (`Tunnel.DialContext`, the userspace
   stack).
-- **Servers:** OpenVPN 2.7.0 (Ubuntu 26.04) and 2.6.19 (Ubuntu 24.04), configured as the target
+- **Servers:** OpenVPN 2.7.0 (Ubuntu 26.04) and 2.6.19 (Ubuntu 24.04), configured for the supported
   profile. The server's log shows data channel offload (DCO) unavailable, so the server's data path
   is single-threaded userspace.
 - **Sample:** 10 runs per arm per server for throughput, each a fresh tunnel; 20 sequential

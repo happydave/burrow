@@ -326,7 +326,7 @@ func (t *Tunnel) LocalAddr() netip.Addr { return t.pushed.Local }
 // Pushed returns a copy of the pushed configuration.
 func (t *Tunnel) Pushed() Pushed {
 	p := t.pushed
-	p.Recorded = slices.Clone(p.Recorded)
+	p.Flags, p.Recorded, p.Unrecognised = slices.Clone(p.Flags), slices.Clone(p.Recorded), slices.Clone(p.Unrecognised)
 	return p
 }
 
@@ -434,9 +434,9 @@ func (t *Tunnel) Err() error {
 	return t.err
 }
 
-// Close tells the server the tunnel is ending, waits up to 2 s for it to
-// acknowledge, and tears everything down. It is safe to call more than
-// once.
+// Close tells the server the tunnel is ending, when the server pushed
+// cc-exit, waits up to Config.CloseWait for it to acknowledge, and tears
+// everything down. It is safe to call more than once.
 func (t *Tunnel) Close() error {
 	t.closeOnce.Do(func() {
 		t.errMu.Lock()

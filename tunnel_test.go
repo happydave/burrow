@@ -133,7 +133,7 @@ func TestLinkMTU(t *testing.T) {
 		{1400, 1492, false, false, 1400},
 		{1500, 0, false, false, 1500},
 		{0, 1492, false, false, 1439},
-		{1450, 1410, true, false, 1385}, // the target profile's low-MTU variant (spec notes 18.3)
+		{1450, 1410, true, false, 1385}, // the supported profile's low-MTU variant (spec notes 18.3)
 		{1500, 1410, true, true, 1385},  // payload semantics do not depend on the outer family
 	} {
 		if got := linkMTU(c.tun, c.mssfix, c.payload, c.v6); got != c.want {

@@ -17,7 +17,7 @@ import (
 )
 
 // writeOVPN writes a configuration for the harness PKI and the given
-// remotes, in the target configuration's shape.
+// remotes, in the supported profile's shape.
 func writeOVPN(t *testing.T, cn string, remotes ...string) string {
 	t.Helper()
 	pki := os.Getenv("BURROW_INTEROP_PKI")

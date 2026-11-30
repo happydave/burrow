@@ -5,8 +5,9 @@ using it connects to an OpenVPN server from an ordinary user process and gets a 
 through the tunnel: no root, no TUN device, no changes to the host's routing or DNS. Traffic runs
 through a userspace TCP/IP stack inside the process.
 
-**Status: first release, not yet tagged.** It targets one server profile, described below. The API
-may change before a tagged release.
+**Status: v0.1.0, the first release.** It supports one server profile, described below. Versions
+before 1.0 may change the API; [CHANGELOG.md](CHANGELOG.md) lists what each release changes and its
+known limits.
 
 ## Example
 
@@ -18,11 +19,15 @@ if err != nil {
 for _, ig := range ignored {
 	log.Printf("ignored %s (line %d): no meaning without a device", ig.Directive, ig.Line)
 }
-dir, err := os.UserCacheDir() // this user's own: no one else can create the file first
+cache, err := os.UserCacheDir() // this user's own: no one else can create the file first
 if err != nil {
 	log.Fatal(err)
 }
-cfg.AdmissionStore = burrow.NewFileStore(filepath.Join(dir, "burrow-attempts.json"))
+dir := filepath.Join(cache, "burrow")
+if err := os.MkdirAll(dir, 0o700); err != nil {
+	log.Fatal(err)
+}
+cfg.AdmissionStore = burrow.NewFileStore(filepath.Join(dir, "attempts.json"))
 
 r := burrow.NewRedialer(cfg)
 tn, err := r.Next(ctx)
@@ -55,11 +60,12 @@ stack. Its `Events`, `Stats`, `Done` and `Err` report what the tunnel is doing.
   - the pushed `ifconfig` under `topology p2p`, `ping`, `ping-restart`, `peer-id` and `tun-mtu`;
   - a push split across several messages;
   - the server's AUTH_FAILED, RESTART, HALT and EXIT;
-  - EXIT on close.
+  - EXIT on close, when the server pushes `cc-exit`.
 - **Renegotiation from either side,** at the server's interval or burrow's (`RenegInterval`,
   default an hour), and before a key reaches its packet limit. At most two key IDs are live.
-- **Configuration files:** the subset of `.ovpn` the target profile uses (`LoadConfig`).
-  - Host and device directives such as `dev` and `daemon` are reported as ignored.
+- **Configuration files:** the subset of `.ovpn` the supported profile uses (`LoadConfig`).
+  - Host and device directives such as `dev tun` and `daemon` are reported as ignored. `dev tap`,
+    a different data plane, is an error.
   - Any other directive, or an honoured one with a value outside the profile, is an error naming
     it.
   - Keys must be unencrypted PEM: PKCS#1, PKCS#8 or SEC 1.
@@ -114,8 +120,8 @@ systems only; elsewhere it refuses every attempt with an error saying so.
 
 ## Platforms
 
-Pure Go, no cgo. Tested on Linux (amd64). The gate also builds for macOS, Windows and FreeBSD, which
-are untested. The file store is Unix-only (above).
+Pure Go, no cgo. CI runs the unit tests on Linux, macOS and Windows; the interop harness, which needs
+rootless podman, runs on Linux. FreeBSD builds but is untested. The file store is Unix-only (above).
 
 ## Performance
 

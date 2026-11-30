@@ -56,11 +56,17 @@ func Dial(ctx context.Context, d Dialer, address string) (*Link, error) {
 func (l *Link) read() {
 	defer close(l.done)
 	buf := make([]byte, wire.MaxDatagram+1)
+	transients := 0
 	for {
 		n, err := l.conn.Read(buf)
 		if err != nil {
 			if transient(err) {
-				continue
+				// Each real ICMP error follows a datagram burrow sent, so
+				// a long unbroken run means the socket returns the error
+				// for ever: stop rather than spin.
+				if transients++; transients <= maxTransients {
+					continue
+				}
 			}
 			if tooBig(err) {
 				l.oversize.Add(1)
@@ -71,6 +77,7 @@ func (l *Link) read() {
 			}
 			return
 		}
+		transients = 0
 		if n > wire.MaxDatagram {
 			l.oversize.Add(1)
 			continue
@@ -82,6 +89,10 @@ func (l *Link) read() {
 		}
 	}
 }
+
+// maxTransients bounds a run of transient read errors with no datagram
+// between them.
+const maxTransients = 1000
 
 // transient reports whether a read error is a network condition the
 // remote may recover from: a connected UDP socket reports an ICMP error as

@@ -145,10 +145,9 @@ func (c ca) intermediate(t *testing.T, ekus []x509.ExtKeyUsage) ca {
 	return ca{ic, key}
 }
 
-// TestVerifyIntermediates (review finding 17): a leaf under an intermediate
-// the server supplies verifies; without the intermediate, or under one
-// whose EKUs leave out serverAuth, it does not. A nil pool is refused
-// (finding 25).
+// TestVerifyIntermediates: a leaf under an intermediate the server
+// supplies verifies; without the intermediate, or under one whose EKUs
+// leave out serverAuth, it does not. A nil pool is refused.
 func TestVerifyIntermediates(t *testing.T) {
 	root := newCA(t, "root")
 	inter := root.intermediate(t, nil)
@@ -170,6 +169,6 @@ func TestVerifyIntermediates(t *testing.T) {
 		t.Fatalf("a nil pool: %v, want the no-CA-pool refusal", err)
 	}
 	if cfg := tlsConfig(root.pool(), tls.Certificate{}, func() time.Time { return now }); cfg.MinVersion != tls.VersionTLS13 {
-		t.Fatalf("minimum TLS version %x, want 1.3 (finding 6)", cfg.MinVersion)
+		t.Fatalf("minimum TLS version %x, want 1.3", cfg.MinVersion)
 	}
 }
