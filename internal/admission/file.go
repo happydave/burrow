@@ -1,6 +1,7 @@
 package admission
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,7 +27,12 @@ type File struct {
 	Now func() time.Time
 }
 
-func (f *File) locked(fn func(records []Record) ([]Record, error)) error {
+func (f *File) locked(ctx context.Context, fn func(records []Record) ([]Record, error)) error {
+	// The context is checked once, before the lock: the lock is held for
+	// one read and one write of a small file.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("admission: %w", err)
+	}
 	lock, err := os.OpenFile(f.Path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return err
@@ -118,9 +124,9 @@ func syncDir(dir string) {
 	_ = d.Close()
 }
 
-func (f *File) Reserve(domain, remote string, p Policy, now time.Time) (string, error) {
+func (f *File) Reserve(ctx context.Context, domain, remote string, p Policy, now time.Time) (string, error) {
 	var id string
-	err := f.locked(func(rs []Record) ([]Record, error) {
+	err := f.locked(ctx, func(rs []Record) ([]Record, error) {
 		if !Allowed(filter(rs, domain), p, now) {
 			return nil, fmt.Errorf("%w: domain %s", ErrRefused, domain)
 		}
@@ -130,8 +136,8 @@ func (f *File) Reserve(domain, remote string, p Policy, now time.Time) (string, 
 	return id, err
 }
 
-func (f *File) Complete(id string, o Outcome) error {
-	return f.locked(func(rs []Record) ([]Record, error) {
+func (f *File) Complete(ctx context.Context, id string, o Outcome) error {
+	return f.locked(ctx, func(rs []Record) ([]Record, error) {
 		for i := range rs {
 			if rs[i].ID == id {
 				rs[i].Outcome = o
@@ -142,9 +148,9 @@ func (f *File) Complete(id string, o Outcome) error {
 	})
 }
 
-func (f *File) Records(domain string) ([]Record, error) {
+func (f *File) Records(ctx context.Context, domain string) ([]Record, error) {
 	var out []Record
-	err := f.locked(func(rs []Record) ([]Record, error) {
+	err := f.locked(ctx, func(rs []Record) ([]Record, error) {
 		out = filter(rs, domain)
 		return nil, nil
 	})

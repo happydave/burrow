@@ -35,6 +35,10 @@ const (
 	exitWait               = 2 * time.Second
 )
 
+// completeWait bounds the admission store's Complete, which runs after the
+// attempt's context may have ended.
+const completeWait = 5 * time.Second
+
 // Config is what a session needs.
 type Config struct {
 	Remote          string // host:port, UDP
@@ -191,12 +195,19 @@ func Connect(ctx context.Context, cfg Config) (*Session, error) {
 		return connect(ctx, cfg)
 	}
 	g := cfg.Guard
-	id, err := g.Store.Reserve(admission.Domain(g.Domain, cfg.Remote), cfg.Remote, g.Policy, cfg.Clock.Now())
+	id, err := g.Store.Reserve(ctx, admission.Domain(g.Domain, cfg.Remote), cfg.Remote, g.Policy, cfg.Clock.Now())
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fail(api.StageLink, api.KindCanceled, err)
+		}
 		return nil, fail(api.StageLink, api.KindAdmissionRefused, err)
 	}
 	s, err := connect(ctx, cfg)
-	if cerr := g.Store.Complete(id, admission.Classify(err)); cerr != nil && err == nil {
+	// The outcome is recorded even when ctx has ended: an attempt left
+	// pending counts as refused.
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), completeWait)
+	defer cancel()
+	if cerr := g.Store.Complete(cctx, id, admission.Classify(err)); cerr != nil && err == nil {
 		// The attempt succeeded but its record could not be completed; it
 		// stays pending, which counts against the domain until it ages out.
 		s.event(api.Event{Kind: api.EventControlMessage, Stage: api.StageEstablished, Reason: "admission record: " + cerr.Error()})

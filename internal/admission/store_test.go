@@ -1,6 +1,7 @@
 package admission
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -37,21 +38,21 @@ func TestReserveCompleteAndRefuse(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := mk()
 			for i := range 3 {
-				id, err := s.Reserve("d", "127.0.0.1:1193", DefaultPolicy, now)
+				id, err := s.Reserve(t.Context(), "d", "127.0.0.1:1193", DefaultPolicy, now)
 				if err != nil {
 					t.Fatalf("attempt %d: %v", i+1, err)
 				}
-				if err := s.Complete(id, Refused); err != nil {
+				if err := s.Complete(t.Context(), id, Refused); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if _, err := s.Reserve("d", "127.0.0.1:1193", DefaultPolicy, now); !errors.Is(err, ErrRefused) {
+			if _, err := s.Reserve(t.Context(), "d", "127.0.0.1:1193", DefaultPolicy, now); !errors.Is(err, ErrRefused) {
 				t.Fatalf("fourth attempt: %v, want ErrRefused", err)
 			}
-			if _, err := s.Reserve("other", "127.0.0.2:1193", DefaultPolicy, now); err != nil {
+			if _, err := s.Reserve(t.Context(), "other", "127.0.0.2:1193", DefaultPolicy, now); err != nil {
 				t.Fatalf("another domain is independent: %v", err)
 			}
-			rs, _ := s.Records("d")
+			rs, _ := s.Records(t.Context(), "d")
 			if len(rs) != 3 {
 				t.Fatalf("%d records, want 3 (a refused reservation adds none)", len(rs))
 			}
@@ -62,10 +63,10 @@ func TestReserveCompleteAndRefuse(t *testing.T) {
 func TestNotCountedFreesTheSlot(t *testing.T) {
 	s := &Memory{}
 	for range 3 {
-		id, _ := s.Reserve("d", "r", DefaultPolicy, now)
-		_ = s.Complete(id, NotCounted)
+		id, _ := s.Reserve(t.Context(), "d", "r", DefaultPolicy, now)
+		_ = s.Complete(t.Context(), id, NotCounted)
 	}
-	if _, err := s.Reserve("d", "r", DefaultPolicy, now); err != nil {
+	if _, err := s.Reserve(t.Context(), "d", "r", DefaultPolicy, now); err != nil {
 		t.Fatalf("not-counted attempts should not use the limit: %v", err)
 	}
 }
@@ -74,17 +75,17 @@ func TestFileStoreSurvivesRestartAndKilledAttempts(t *testing.T) {
 	needFileLock(t)
 	path := filepath.Join(t.TempDir(), "history.json")
 	a := &File{Path: path, Now: fixedNow}
-	id, err := a.Reserve("d", "r", DefaultPolicy, now)
+	id, err := a.Reserve(t.Context(), "d", "r", DefaultPolicy, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = a.Complete(id, Refused)
-	_, _ = a.Reserve("d", "r", DefaultPolicy, now) // never completed: the process was killed
-	b := &File{Path: path, Now: fixedNow}          // a new process
-	if _, err := b.Reserve("d", "r", DefaultPolicy, now); err != nil {
+	_ = a.Complete(t.Context(), id, Refused)
+	_, _ = a.Reserve(t.Context(), "d", "r", DefaultPolicy, now) // never completed: the process was killed
+	b := &File{Path: path, Now: fixedNow}                       // a new process
+	if _, err := b.Reserve(t.Context(), "d", "r", DefaultPolicy, now); err != nil {
 		t.Fatalf("third attempt: %v", err)
 	}
-	if _, err := b.Reserve("d", "r", DefaultPolicy, now); !errors.Is(err, ErrRefused) {
+	if _, err := b.Reserve(t.Context(), "d", "r", DefaultPolicy, now); !errors.Is(err, ErrRefused) {
 		t.Fatalf("the killed attempt was not counted: %v", err)
 	}
 	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
@@ -98,8 +99,8 @@ func TestFileStoreLockAllowsOneOfManyForTheLastSlot(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "history.json")
 		seed := &File{Path: path, Now: fixedNow}
 		for range 2 {
-			id, _ := seed.Reserve("d", "r", DefaultPolicy, now)
-			_ = seed.Complete(id, Refused)
+			id, _ := seed.Reserve(t.Context(), "d", "r", DefaultPolicy, now)
+			_ = seed.Complete(t.Context(), id, Refused)
 		}
 		var wg sync.WaitGroup
 		var mu sync.Mutex
@@ -109,7 +110,7 @@ func TestFileStoreLockAllowsOneOfManyForTheLastSlot(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				s := &File{Path: path, Now: fixedNow} // each its own instance, as separate processes would be
-				if _, err := s.Reserve("d", "r", DefaultPolicy, now); err == nil {
+				if _, err := s.Reserve(t.Context(), "d", "r", DefaultPolicy, now); err == nil {
 					mu.Lock()
 					won++
 					mu.Unlock()
@@ -130,7 +131,7 @@ func TestCorruptHistoryRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &File{Path: path, Now: fixedNow}
-	if _, err := s.Reserve("d", "r", DefaultPolicy, now); err == nil {
+	if _, err := s.Reserve(t.Context(), "d", "r", DefaultPolicy, now); err == nil {
 		t.Fatal("a corrupt history allowed an attempt")
 	}
 	if data, _ := os.ReadFile(path); string(data) != "{not json" {
@@ -141,7 +142,7 @@ func TestCorruptHistoryRefuses(t *testing.T) {
 func TestMissingDirectoryRefuses(t *testing.T) {
 	needFileLock(t)
 	s := &File{Path: filepath.Join(t.TempDir(), "absent", "history.json")}
-	if _, err := s.Reserve("d", "r", DefaultPolicy, now); err == nil {
+	if _, err := s.Reserve(t.Context(), "d", "r", DefaultPolicy, now); err == nil {
 		t.Fatal("reserve succeeded with no directory for the history")
 	}
 }
@@ -154,16 +155,16 @@ func TestFileStorePrunesByItsClock(t *testing.T) {
 	}{{23 * time.Hour, 1}, {25 * time.Hour, 0}} {
 		path := filepath.Join(t.TempDir(), "history.json")
 		writer := &File{Path: path, Now: fixedNow}
-		id, err := writer.Reserve("d", "r", DefaultPolicy, now)
+		id, err := writer.Reserve(t.Context(), "d", "r", DefaultPolicy, now)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_ = writer.Complete(id, Refused)
+		_ = writer.Complete(t.Context(), id, Refused)
 		later := &File{Path: path, Now: func() time.Time { return now.Add(c.age) }}
-		if _, err := later.Reserve("other", "r", DefaultPolicy, now.Add(c.age)); err != nil { // a write prunes
+		if _, err := later.Reserve(t.Context(), "other", "r", DefaultPolicy, now.Add(c.age)); err != nil { // a write prunes
 			t.Fatal(err)
 		}
-		if rs, _ := later.Records("d"); len(rs) != c.kept {
+		if rs, _ := later.Records(t.Context(), "d"); len(rs) != c.kept {
 			t.Errorf("a refused record %v old: %d kept, want %d", c.age, len(rs), c.kept)
 		}
 	}
@@ -182,10 +183,10 @@ func TestFileStoreClampsAndPrunes(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &File{Path: path, Now: fixedNow}
-	if _, err := s.Reserve("other", "r", DefaultPolicy, now); err != nil { // a write
+	if _, err := s.Reserve(t.Context(), "other", "r", DefaultPolicy, now); err != nil { // a write
 		t.Fatal(err)
 	}
-	rs, _ := s.Records("d")
+	rs, _ := s.Records(t.Context(), "d")
 	if len(rs) != 1 || rs[0].ID != "f" || !rs[0].Time.Equal(now) {
 		t.Fatalf("records %+v, want only the future record, brought to now", rs)
 	}
@@ -194,13 +195,29 @@ func TestFileStoreClampsAndPrunes(t *testing.T) {
 // TestMemoryStorePrunes: records older than a day are dropped on reserve.
 func TestMemoryStorePrunes(t *testing.T) {
 	m := &Memory{}
-	if _, err := m.Reserve("d", "r", DefaultPolicy, now.Add(-25*time.Hour)); err != nil {
+	if _, err := m.Reserve(t.Context(), "d", "r", DefaultPolicy, now.Add(-25*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Reserve("d", "r", DefaultPolicy, now); err != nil {
+	if _, err := m.Reserve(t.Context(), "d", "r", DefaultPolicy, now); err != nil {
 		t.Fatal(err)
 	}
-	if rs, _ := m.Records("d"); len(rs) != 1 {
+	if rs, _ := m.Records(t.Context(), "d"); len(rs) != 1 {
 		t.Fatalf("%d records, want the 25-hour-old one pruned", len(rs))
+	}
+}
+
+func TestDoneContextWritesNothing(t *testing.T) {
+	for name, mk := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			s := mk()
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if _, err := s.Reserve(ctx, "d", "r", DefaultPolicy, now); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Reserve with a done context: %v, want context.Canceled", err)
+			}
+			if rs, _ := s.Records(t.Context(), "d"); len(rs) != 0 {
+				t.Fatalf("records %+v after a Reserve with a done context, want none", rs)
+			}
+		})
 	}
 }

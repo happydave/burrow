@@ -86,13 +86,75 @@ type Dialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }
 
+// AdmissionStore keeps the admission guard's attempt history.
+// NewMemoryStore and NewFileStore return this package's stores; a store
+// shared by several hosts can be written outside it, and the admissiontest
+// package checks one against this contract.
+//
+// Reserve decides with AdmissionAllowed over the domain's records, using
+// the now it is given and not its own clock, and then, as one atomic step
+// with respect to every other Reserve on the same history, either refuses
+// or appends a pending record with a new non-empty ID, the domain, the
+// remote and now. A refusal wraps ErrAdmissionRefused and adds no record.
+// Reserve returns promptly once ctx is done. Any error from Reserve stops
+// the attempt before a packet is sent; it is reported as kind
+// KindAdmissionRefused at the link stage, or KindCanceled when the
+// attempt's context has ended.
+//
+// A pending record counts as refused until it leaves the window, so an
+// attempt whose process died still counts. Complete sets the outcome of
+// the record with that ID, and an unknown ID is an error. burrow calls it
+// once per reserved attempt, with a context that is not canceled with the
+// attempt but is bounded at a few seconds. Records returns a domain's
+// records in any order; a domain with none returns none and no error.
+//
+// A store may drop records older than the longest window it serves; the
+// stores in this package keep a day. A history shared across hosts relies
+// on their clocks agreeing to within a small part of the window.
+//
+// The Redialer waits and tries again after a refusal or a store error. It
+// gives up on an error wrapping fs.ErrNotExist or fs.ErrPermission, and
+// on the file store's corrupt history or missing flock.
+type AdmissionStore interface {
+	Reserve(ctx context.Context, domain, remote string, p AdmissionPolicy, now time.Time) (id string, err error)
+	Complete(ctx context.Context, id string, o AdmissionOutcome) error
+	Records(ctx context.Context, domain string) ([]AdmissionRecord, error)
+}
+
+// The guard holds the store as an admission.Store; the two interfaces
+// must keep the same methods.
+var (
+	_ admission.Store = AdmissionStore(nil)
+	_ AdmissionStore  = admission.Store(nil)
+)
+
 // Admission guard types, re-exported.
 type (
-	AdmissionStore   = admission.Store
 	AdmissionPolicy  = admission.Policy
 	AdmissionRecord  = admission.Record
 	AdmissionOutcome = admission.Outcome
 )
+
+// Outcomes of an attempt, as AdmissionRecord holds them. A pending
+// attempt counts as refused.
+const (
+	OutcomePending     = admission.Pending
+	OutcomeEstablished = admission.Established
+	OutcomeRefused     = admission.Refused
+	OutcomeNotCounted  = admission.NotCounted
+)
+
+// ErrAdmissionRefused is the error a store's Reserve wraps when the policy
+// allows no further attempt.
+var ErrAdmissionRefused = admission.ErrRefused
+
+// AdmissionAllowed is the guard's decision: whether another attempt may
+// start, given a domain's records, the policy and the time. A pending
+// record counts as refused, a record exactly a window old still counts,
+// and one dated after now counts.
+func AdmissionAllowed(records []AdmissionRecord, p AdmissionPolicy, now time.Time) bool {
+	return admission.Allowed(records, p, now)
+}
 
 // DefaultAdmissionPolicy allows three refused attempts per domain an hour.
 var DefaultAdmissionPolicy = admission.DefaultPolicy

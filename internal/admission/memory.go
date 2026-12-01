@@ -1,6 +1,7 @@
 package admission
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -21,7 +22,10 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-func (m *Memory) Reserve(domain, remote string, p Policy, now time.Time) (string, error) {
+func (m *Memory) Reserve(ctx context.Context, domain, remote string, p Policy, now time.Time) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("admission: %w", err)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// Records older than any window are dropped, as the file store does,
@@ -36,7 +40,10 @@ func (m *Memory) Reserve(domain, remote string, p Policy, now time.Time) (string
 	return id, nil
 }
 
-func (m *Memory) Complete(id string, o Outcome) error {
+func (m *Memory) Complete(ctx context.Context, id string, o Outcome) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("admission: %w", err)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i := range m.records {
@@ -48,7 +55,10 @@ func (m *Memory) Complete(id string, o Outcome) error {
 	return fmt.Errorf("admission: no record %s", id)
 }
 
-func (m *Memory) Records(domain string) ([]Record, error) {
+func (m *Memory) Records(ctx context.Context, domain string) ([]Record, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("admission: %w", err)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return filter(m.records, domain), nil

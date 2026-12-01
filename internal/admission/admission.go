@@ -5,6 +5,7 @@
 package admission
 
 import (
+	"context"
 	"errors"
 	"net"
 	"time"
@@ -107,14 +108,16 @@ func Domain(configured, remote string) string {
 }
 
 // Store keeps attempt histories. Reserve checks and records in one step.
+// The root package's AdmissionStore has the same methods and documents the
+// contract.
 type Store interface {
 	// Reserve applies Allowed to the domain's records under the store's
 	// lock, and either refuses or adds a pending record.
-	Reserve(domain, remote string, p Policy, now time.Time) (id string, err error)
+	Reserve(ctx context.Context, domain, remote string, p Policy, now time.Time) (id string, err error)
 	// Complete sets a reserved attempt's outcome.
-	Complete(id string, o Outcome) error
+	Complete(ctx context.Context, id string, o Outcome) error
 	// Records returns a domain's history.
-	Records(domain string) ([]Record, error)
+	Records(ctx context.Context, domain string) ([]Record, error)
 }
 
 // ErrRefused is returned by Reserve when the policy forbids another attempt.

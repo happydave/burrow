@@ -108,6 +108,11 @@ caller can give it a looser policy, but not remove it. The history lives in memo
 `NewFileStore` shares it between processes on one host. It uses `flock`, so it works on Unix
 systems only; elsewhere it refuses every attempt with an error saying so.
 
+Hosts that share one source address can share one history through a store of their own: a database
+or a coordinating service. The contract is on `AdmissionStore`. `admissiontest.Run` checks a store
+against it with the cases the built-in stores pass. [examples/sharedstore](examples/sharedstore) is
+a small store kept by a coordinator over HTTP.
+
 ## Security notes
 
 - `Config.InsecureKeyLog` writes every TLS session's secrets in the NSS key-log format, for

@@ -105,7 +105,7 @@ func TestRefusedDoesNotFailOver(t *testing.T) {
 		t.Fatalf("err %v, want AUTH_FAILED", err)
 	}
 	host, _, _ := net.SplitHostPort(server(t))
-	rs, err := store.Records(host)
+	rs, err := store.Records(t.Context(), host)
 	if err != nil || len(rs) != 1 || rs[0].Outcome != "refused" {
 		t.Fatalf("records %+v, %v; want exactly one, refused: a second would mean a failover after the answer", rs, err)
 	}

@@ -188,11 +188,11 @@ func TestDefaultGuard(t *testing.T) {
 	// Unreachable is not counted, so the history comes from records that
 	// count: three refusals within the hour.
 	for range 3 {
-		id, err := processStore.Reserve("192.0.2.1", "192.0.2.1:1193", DefaultAdmissionPolicy, time.Now())
+		id, err := processStore.Reserve(t.Context(), "192.0.2.1", "192.0.2.1:1193", DefaultAdmissionPolicy, time.Now())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := processStore.Complete(id, admission.Refused); err != nil {
+		if err := processStore.Complete(t.Context(), id, admission.Refused); err != nil {
 			t.Fatal(err)
 		}
 	}

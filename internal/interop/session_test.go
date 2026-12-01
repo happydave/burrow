@@ -148,7 +148,7 @@ func TestGuardCapsRefusals(t *testing.T) {
 	if !errors.Is(err, api.KindAdmissionRefused) {
 		t.Fatalf("fourth attempt: %v, want admission refused", err)
 	}
-	rs, err := store.Records("127.0.0.1")
+	rs, err := store.Records(t.Context(), "127.0.0.1")
 	if err != nil || len(rs) != 3 {
 		t.Fatalf("records %+v, %v; want three", rs, err)
 	}

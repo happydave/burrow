@@ -33,7 +33,9 @@
 // Every attempt passes an admission guard that counts refused attempts
 // per ban domain and refuses one that would exceed its policy, so a client
 // stays under a server's ban on repeated refused connects. The guard
-// cannot be turned off; a Config can loosen its policy.
+// cannot be turned off; a Config can loosen its policy. Its history can be
+// shared by several hosts through an AdmissionStore of the caller's own,
+// whose contract that interface documents.
 //
 // Versions before 1.0 may change the API.
 package burrow

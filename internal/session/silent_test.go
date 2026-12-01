@@ -50,7 +50,7 @@ func TestGuardStopsTheFourthRefusedAttempt(t *testing.T) {
 	if n := srv.Resets(); n != 3 {
 		t.Fatalf("the server saw %d hard resets, want 3: the guard must refuse before sending", n)
 	}
-	rs, _ := store.Records("127.0.0.1")
+	rs, _ := store.Records(t.Context(), "127.0.0.1")
 	refused := 0
 	for _, r := range rs {
 		if r.Outcome == admission.Refused {

@@ -151,7 +151,7 @@ func TestFailoverReachesAnsweringServer(t *testing.T) {
 	}
 	// Both attempts are in the configuration's one domain: not counted for
 	// the silent remote, refused for the server.
-	rs, err := cfg.AdmissionStore.Records("127.0.0.1,silent.test")
+	rs, err := cfg.AdmissionStore.Records(t.Context(), "127.0.0.1,silent.test")
 	if err != nil || len(rs) != 2 || rs[0].Outcome != admission.NotCounted || rs[1].Outcome != admission.Refused {
 		t.Fatalf("records %+v, %v; want not counted then refused, in one domain", rs, err)
 	}
@@ -304,7 +304,7 @@ func TestSharedDomainAcrossPorts(t *testing.T) {
 	if p.Resets() != 3 || q.Resets() != 0 {
 		t.Fatalf("resets: first port %d, second %d; want 3 and 0", p.Resets(), q.Resets())
 	}
-	rs, err := cfg.AdmissionStore.Records("127.0.0.1")
+	rs, err := cfg.AdmissionStore.Records(t.Context(), "127.0.0.1")
 	if err != nil || len(rs) != 3 {
 		t.Fatalf("records %+v, %v: want three in the one domain", rs, err)
 	}

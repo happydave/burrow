@@ -4,11 +4,29 @@ Versions before 1.0 may change the API.
 
 ## Unreleased
 
+### Changed (breaking)
+
+- `AdmissionStore`'s methods take a `context.Context` first. `Reserve` gets the connect attempt's
+  context, so a store that waits on a network ends with the attempt. `Complete` gets a context that
+  outlives the attempt, with its own bound, so the outcome is recorded. `AdmissionStore` is now an
+  interface declared in `burrow`, and its documentation states the contract a store keeps.
+- A `Reserve` that fails because the attempt's context has ended is reported as kind `canceled`, not
+  `admission refused`.
+
 ### Added
 
 - `ParseConfig`, for a configuration already in memory: it reads the CA, certificate and key through
   a caller's function, given each path as written, and applies every check `LoadConfig` does.
   `LoadConfig` is now built on it, with the same results and messages.
+- What a store outside this module needs:
+  - the guard's decision, `AdmissionAllowed`;
+  - the refusal error, `ErrAdmissionRefused`;
+  - the outcome values, `OutcomePending`, `OutcomeEstablished`, `OutcomeRefused` and
+    `OutcomeNotCounted`.
+- `admissiontest`, a conformance suite for an `AdmissionStore`, which the memory and file stores
+  pass.
+- `examples/sharedstore`, an example store kept by a coordinator over HTTP, for hosts that share one
+  source address.
 
 ## v0.1.0 (2026-11-30)
 
