@@ -77,3 +77,36 @@ func ExampleParseConfig() {
 	}
 	fmt.Println(len(cfg.Remotes), "remotes")
 }
+
+// A UDP service that keeps its socket across reconnects and re-announces
+// its address when a new tunnel brings a different one.
+func ExampleSupervise() {
+	cfg, _, err := burrow.LoadConfig("client.ovpn")
+	if err != nil {
+		log.Fatal(err)
+	}
+	s, err := burrow.Supervise(context.Background(), cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer s.Close()
+	pc, err := s.ListenUDP(5000)
+	if err != nil {
+		log.Fatal(err)
+	}
+	go func() {
+		for e := range s.Events() {
+			if e.Kind == burrow.EventAddressChanged {
+				log.Printf("now at %v (was %v): announce it", e.Local, e.PrevLocal)
+			}
+		}
+	}()
+	buf := make([]byte, 2048)
+	for {
+		n, from, err := pc.ReadFrom(buf)
+		if err != nil {
+			log.Fatal(err) // the supervisor ended: s.Err() says why
+		}
+		_, _ = pc.WriteTo(buf[:n], from)
+	}
+}

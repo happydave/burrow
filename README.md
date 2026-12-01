@@ -45,6 +45,15 @@ with a backoff. `Tunnel` offers `DialContext`, `ListenTCP` and `ListenUDP` throu
 With `Config.RawPackets` it offers `ReadPacket` and `WritePacket` instead, for a caller with its own
 stack. Its `Events`, `Stats`, `Done` and `Err` report what the tunnel is doing.
 
+A long-lived caller can let a `Supervisor` own the reconnect loop. `Supervise` starts one, and its
+`ListenUDP` returns a `net.PacketConn` that each new tunnel rebinds at the tunnel's pushed address,
+on the same port. A read waits through the gap between tunnels. A write in the gap fails at once
+with `ErrNoTunnel` and is not queued. Deadlines carry across reconnects. The Supervisor's events
+include every tunnel's own, plus `connected`, `disconnected` and `address changed` with the old and
+new address. Sockets are rebound before those events are sent, so a caller that re-announces its
+address on them is already listening there. TCP and `DialContext` stay on the current tunnel
+(`Supervisor.Tunnel`).
+
 ## Supported in the first release
 
 - **Transport:** UDP, to an ordered list of remotes. burrow moves to the next remote only while no

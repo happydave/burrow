@@ -1,0 +1,494 @@
+package burrow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"sync"
+	"time"
+)
+
+// ErrNoTunnel is the error a Supervisor's UDP socket returns from a write
+// while no tunnel is up. Nothing is queued for the next tunnel.
+var ErrNoTunnel = errors.New("burrow: no tunnel")
+
+// Supervisor keeps one configuration connected through a Redialer and
+// hands out UDP sockets that last across reconnects. Each new tunnel
+// rebinds every open socket to its pushed address, on the socket's port,
+// before the connected and address changed events are sent, so a caller
+// that re-announces its address on those events is already listening
+// there. A read waits through the gap between tunnels; a write in the gap
+// fails with ErrNoTunnel. TCP and DialContext stay on the current Tunnel.
+// A Supervisor is safe for concurrent use.
+type Supervisor struct {
+	cfg    Config
+	cancel context.CancelFunc
+	done   chan struct{}
+	events chan Event
+	// beforeRebind, set only by tests, runs when a tunnel is up and before
+	// its sockets are bound.
+	beforeRebind func()
+
+	evMu sync.Mutex
+	lost int
+
+	mu      sync.Mutex
+	tunnel  *Tunnel
+	local   netip.Addr
+	sockets map[*durableUDP]struct{}
+	ended   bool
+	closed  bool
+	err     error
+}
+
+// Supervise starts a Supervisor for cfg and returns without waiting for a
+// tunnel. It ends when Close is called, ctx ends, or the Redialer returns
+// an error retrying cannot fix. cfg must use the network stack, not
+// RawPackets.
+func Supervise(ctx context.Context, cfg Config) (*Supervisor, error) {
+	return supervise(ctx, cfg, nil)
+}
+
+func supervise(ctx context.Context, cfg Config, beforeRebind func()) (*Supervisor, error) {
+	if cfg.RawPackets {
+		return nil, errors.New("burrow: a Supervisor's sockets need the network stack; RawPackets is set")
+	}
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	sctx, cancel := context.WithCancel(ctx)
+	s := &Supervisor{cfg: cfg, cancel: cancel, done: make(chan struct{}), events: make(chan Event, EventQueue),
+		sockets: map[*durableUDP]struct{}{}, beforeRebind: beforeRebind}
+	go s.run(ctx, sctx)
+	return s, nil
+}
+
+func (s *Supervisor) run(parent, ctx context.Context) {
+	r := NewRedialer(s.cfg)
+	var err error
+	for {
+		tn, nerr := r.Next(ctx)
+		if nerr != nil {
+			err = nerr
+			break
+		}
+		if s.beforeRebind != nil {
+			s.beforeRebind()
+		}
+		s.up(tn)
+		ended := false
+		for !ended {
+			select {
+			case e := <-tn.Events():
+				s.forward(e)
+			case <-tn.Done():
+				ended = true
+			case <-ctx.Done():
+				_ = tn.Close()
+				ended = true
+			}
+		}
+		s.down(tn)
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	s.mu.Lock()
+	switch {
+	case s.closed:
+		err = nil
+	case parent.Err() != nil:
+		err = parent.Err()
+	}
+	s.ended, s.err = true, err
+	sockErr := net.ErrClosed
+	if err != nil {
+		sockErr = fmt.Errorf("burrow: the supervisor ended: %w", err)
+	}
+	socks := make([]*durableUDP, 0, len(s.sockets))
+	for d := range s.sockets {
+		socks = append(socks, d)
+	}
+	s.mu.Unlock()
+	for _, d := range socks {
+		d.end(sockErr)
+	}
+	s.cancel()
+	close(s.done)
+}
+
+// up rebinds the sockets to tn, then sends the tunnel's buffered events,
+// connected, and address changed when the address differs from the last
+// tunnel's.
+func (s *Supervisor) up(tn *Tunnel) {
+	s.mu.Lock()
+	prev := s.local
+	s.tunnel, s.local = tn, tn.LocalAddr()
+	for d := range s.sockets {
+		d.bind(tn)
+	}
+	s.mu.Unlock()
+	s.drain(tn)
+	s.forward(Event{Kind: EventConnected, Time: time.Now(), Stage: StageEstablished, Reason: tn.RemoteAddr().String(), Local: tn.LocalAddr()})
+	if prev.IsValid() && prev != tn.LocalAddr() {
+		s.forward(Event{Kind: EventAddressChanged, Time: time.Now(), Stage: StageEstablished, PrevLocal: prev, Local: tn.LocalAddr()})
+	}
+}
+
+// down unbinds the sockets from an ended tunnel and sends its remaining
+// events, then disconnected.
+func (s *Supervisor) down(tn *Tunnel) {
+	s.mu.Lock()
+	s.tunnel = nil
+	for d := range s.sockets {
+		d.unbind()
+	}
+	s.mu.Unlock()
+	s.drain(tn)
+	reason := "closed"
+	if err := tn.Err(); err != nil {
+		reason = err.Error()
+	}
+	s.forward(Event{Kind: EventDisconnected, Time: time.Now(), Reason: reason})
+}
+
+func (s *Supervisor) drain(tn *Tunnel) {
+	for {
+		select {
+		case e := <-tn.Events():
+			s.forward(e)
+		default:
+			return
+		}
+	}
+}
+
+// forward delivers e without blocking. A full queue drops it, and the next
+// delivered event's Lost counts it, with any the tunnel had counted.
+func (s *Supervisor) forward(e Event) {
+	s.evMu.Lock()
+	defer s.evMu.Unlock()
+	e.Lost += s.lost
+	select {
+	case s.events <- e:
+		s.lost = 0
+	default:
+		s.lost = e.Lost + 1
+	}
+}
+
+// Events returns the Supervisor's events: every tunnel's own, and
+// connected, disconnected and address changed. The channel holds
+// EventQueue events and drops when full, as Tunnel.Events does. It is
+// never closed: watch Done for the end.
+func (s *Supervisor) Events() <-chan Event { return s.events }
+
+// Done is closed when the Supervisor has ended, its last tunnel is closed
+// and its sockets have been woken.
+func (s *Supervisor) Done() <-chan struct{} { return s.done }
+
+// Err says why the Supervisor ended: nil after Close, ctx's error when the
+// context ended, otherwise the Redialer's error.
+func (s *Supervisor) Err() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
+
+// Close ends the Supervisor, closing its tunnel, and waits for Done. It is
+// safe to call more than once.
+func (s *Supervisor) Close() error {
+	s.mu.Lock()
+	if !s.ended {
+		s.closed = true
+	}
+	s.mu.Unlock()
+	s.cancel()
+	<-s.done
+	return nil
+}
+
+// Tunnel returns the current tunnel, or nil between tunnels.
+func (s *Supervisor) Tunnel() *Tunnel {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tunnel
+}
+
+// LocalAddr is the current tunnel's pushed address, or the last one
+// between tunnels.
+func (s *Supervisor) LocalAddr() netip.Addr {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.local
+}
+
+// ListenUDP opens a UDP socket on port that each tunnel binds at its
+// pushed address. Port 0 takes a port at the first bind and keeps it.
+// Reads wait between tunnels; a datagram that reached a tunnel's socket
+// but was not read before that tunnel ended is lost.
+func (s *Supervisor) ListenUDP(port uint16) (net.PacketConn, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		if s.err == nil {
+			return nil, net.ErrClosed
+		}
+		return nil, fmt.Errorf("burrow: the supervisor ended: %w", s.err)
+	}
+	if port != 0 {
+		for d := range s.sockets {
+			if d.boundPort() == port {
+				return nil, fmt.Errorf("burrow: port %d is already open on this supervisor", port)
+			}
+		}
+	}
+	d := &durableUDP{s: s, port: port, wake: make(chan struct{})}
+	s.sockets[d] = struct{}{}
+	if s.tunnel != nil {
+		d.bind(s.tunnel)
+	}
+	return d, nil
+}
+
+func (s *Supervisor) remove(d *durableUDP) {
+	s.mu.Lock()
+	delete(s.sockets, d)
+	s.mu.Unlock()
+}
+
+// durableUDP is a Supervisor's UDP socket. Its tunnel socket is replaced
+// on every new tunnel.
+type durableUDP struct {
+	s *Supervisor
+
+	mu    sync.Mutex
+	port  uint16 // requested, then bound
+	cur   net.PacketConn
+	tdone <-chan struct{} // cur's tunnel's Done
+	local netip.AddrPort
+	gen   uint64        // counts binds and unbinds
+	wake  chan struct{} // closed and replaced on any change
+	rdl   time.Time
+	wdl   time.Time
+	shut  bool
+	err   error // the end, or a failed bind
+}
+
+// changed wakes waiters; with mu held.
+func (d *durableUDP) changed(binding bool) {
+	close(d.wake)
+	d.wake = make(chan struct{})
+	if binding {
+		d.gen++
+	}
+}
+
+func (d *durableUDP) boundPort() uint16 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.port
+}
+
+func (d *durableUDP) bind(tn *Tunnel) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.shut || d.err != nil {
+		return
+	}
+	pc, err := tn.ListenUDP(netip.AddrPortFrom(tn.LocalAddr(), d.port))
+	if err != nil {
+		d.err = fmt.Errorf("burrow: binding UDP port %d: %w", d.port, err)
+		d.changed(true)
+		return
+	}
+	local, _ := netip.ParseAddrPort(pc.LocalAddr().String())
+	d.port = local.Port()
+	if !d.rdl.IsZero() {
+		_ = pc.SetReadDeadline(d.rdl)
+	}
+	if !d.wdl.IsZero() {
+		_ = pc.SetWriteDeadline(d.wdl)
+	}
+	d.cur, d.tdone, d.local = pc, tn.Done(), local
+	d.changed(true)
+}
+
+func (d *durableUDP) unbind() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cur != nil {
+		_ = d.cur.Close()
+		d.cur, d.tdone = nil, nil
+		d.changed(true)
+	}
+}
+
+func (d *durableUDP) end(err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.err == nil {
+		d.err = err
+	}
+	if d.cur != nil {
+		_ = d.cur.Close()
+		d.cur, d.tdone = nil, nil
+	}
+	d.changed(true)
+}
+
+// state is what a read or write acts on, or the error that stops it.
+func (d *durableUDP) state(op string) (cur net.PacketConn, tdone <-chan struct{}, wake chan struct{}, gen uint64, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch {
+	case d.shut:
+		return nil, nil, nil, 0, d.opErr(op, net.ErrClosed)
+	case d.err != nil:
+		return nil, nil, nil, 0, d.opErr(op, d.err)
+	}
+	return d.cur, d.tdone, d.wake, d.gen, nil
+}
+
+func (d *durableUDP) opErr(op string, err error) error {
+	return &net.OpError{Op: op, Net: "udp", Err: err}
+}
+
+// wait blocks until wake closes or the read deadline passes.
+func (d *durableUDP) wait(wake chan struct{}) error {
+	d.mu.Lock()
+	dl := d.rdl
+	d.mu.Unlock()
+	if dl.IsZero() {
+		<-wake
+		return nil
+	}
+	left := time.Until(dl)
+	if left <= 0 {
+		return d.opErr("read", os.ErrDeadlineExceeded)
+	}
+	t := time.NewTimer(left)
+	defer t.Stop()
+	select {
+	case <-wake:
+		return nil
+	case <-t.C:
+		return d.opErr("read", os.ErrDeadlineExceeded)
+	}
+}
+
+func (d *durableUDP) ReadFrom(b []byte) (int, net.Addr, error) {
+	for {
+		cur, _, wake, gen, err := d.state("read")
+		if err != nil {
+			return 0, nil, err
+		}
+		if cur == nil {
+			if err := d.wait(wake); err != nil {
+				return 0, nil, err
+			}
+			continue
+		}
+		n, addr, err := cur.ReadFrom(b)
+		if err == nil {
+			return n, addr, nil
+		}
+		if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+			return n, addr, err
+		}
+		// Any other error is the tunnel's end, which the read waits out
+		// until the socket is rebound, closed or ended.
+		d.mu.Lock()
+		same, wake := d.gen == gen, d.wake
+		d.mu.Unlock()
+		if same {
+			if err := d.wait(wake); err != nil {
+				return 0, nil, err
+			}
+		}
+	}
+}
+
+func (d *durableUDP) WriteTo(b []byte, addr net.Addr) (int, error) {
+	cur, tdone, _, gen, err := d.state("write")
+	if err != nil {
+		return 0, err
+	}
+	if cur == nil {
+		return 0, d.opErr("write", ErrNoTunnel)
+	}
+	n, err := cur.WriteTo(b, addr)
+	if err == nil {
+		return n, nil
+	}
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		return n, err
+	}
+	d.mu.Lock()
+	moved := d.gen != gen
+	d.mu.Unlock()
+	select {
+	case <-tdone:
+		moved = true
+	default:
+	}
+	if moved {
+		return 0, d.opErr("write", ErrNoTunnel)
+	}
+	return n, err
+}
+
+func (d *durableUDP) Close() error {
+	d.mu.Lock()
+	if d.shut {
+		d.mu.Unlock()
+		return nil
+	}
+	d.shut = true
+	if d.cur != nil {
+		_ = d.cur.Close()
+		d.cur, d.tdone = nil, nil
+	}
+	d.changed(true)
+	d.mu.Unlock()
+	d.s.remove(d)
+	return nil
+}
+
+func (d *durableUDP) LocalAddr() net.Addr {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.local.IsValid() {
+		return net.UDPAddrFromAddrPort(d.local)
+	}
+	return &net.UDPAddr{Port: int(d.port)}
+}
+
+func (d *durableUDP) SetDeadline(t time.Time) error {
+	_ = d.SetReadDeadline(t)
+	return d.SetWriteDeadline(t)
+}
+
+func (d *durableUDP) SetReadDeadline(t time.Time) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.rdl = t
+	if d.cur != nil {
+		_ = d.cur.SetReadDeadline(t)
+	}
+	d.changed(false)
+	return nil
+}
+
+func (d *durableUDP) SetWriteDeadline(t time.Time) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.wdl = t
+	if d.cur != nil {
+		_ = d.cur.SetWriteDeadline(t)
+	}
+	return nil
+}

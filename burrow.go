@@ -9,7 +9,8 @@
 // be built directly, or read from an .ovpn file with LoadConfig, which
 // reports the host and device directives it ignores and refuses anything
 // outside the supported profile. A Redialer keeps one configuration
-// connected, with a backoff between attempts.
+// connected, with a backoff between attempts. A Supervisor runs a Redialer
+// for the caller and hands out UDP sockets that last across reconnects.
 //
 // # Using the tunnel
 //

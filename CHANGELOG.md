@@ -27,6 +27,14 @@ Versions before 1.0 may change the API.
   pass.
 - `examples/sharedstore`, an example store kept by a coordinator over HTTP, for hosts that share one
   source address.
+- `Supervise` and `Supervisor`, which own the reconnect loop and hand out UDP sockets that last
+  across reconnects:
+  - each new tunnel rebinds them at its pushed address and the same port;
+  - reads wait through the gap;
+  - a write in the gap fails with `ErrNoTunnel`;
+  - deadlines carry across.
+- The events `connected`, `disconnected` and `address changed`, and the `Event` fields `Local` and
+  `PrevLocal`.
 
 ## v0.1.0 (2026-11-30)
 

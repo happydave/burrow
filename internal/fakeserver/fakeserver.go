@@ -16,6 +16,7 @@ import (
 	"encoding/binary"
 	"math/big"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,9 @@ type Options struct {
 	// and peer-id give the data channel, which echoes each IP packet back
 	// under the key it arrived on.
 	Push string
+	// Pushes, when set, overrides Push per session: the nth client
+	// session (from 0) gets Pushes[n], and later ones the last entry.
+	Pushes []string
 	// SendOnNewKey sends one data packet under each renegotiated key 100 ms
 	// after the server has installed it, by when the client has its key too
 	// (real servers waited about 9.5 s).
@@ -302,6 +306,7 @@ type client struct {
 	keys       map[uint8]*skey
 	newest     uint8
 	cipher     string
+	push       string
 	arrivals   []Arrival
 	newKeySent map[uint8]time.Time
 }
@@ -309,14 +314,18 @@ type client struct {
 func (s *Server) newClient(id wire.SessionID, from net.Addr) *client {
 	c := &client{s: s, id: id, from: from, keys: map[uint8]*skey{}, newKeySent: map[uint8]time.Time{},
 		own: wire.SessionID{0x5e, 1, 2, 3, 4, 5, 6, 7}, cipher: "AES-256-GCM"}
-	for _, f := range strings.Split(s.opts.Push, ",") {
+	s.mu.Lock()
+	c.push = s.opts.Push
+	if p := s.opts.Pushes; len(p) > 0 {
+		c.push = p[min(len(s.clients), len(p)-1)]
+	}
+	s.clients = append(s.clients, c)
+	s.mu.Unlock()
+	for _, f := range strings.Split(c.push, ",") {
 		if v, ok := strings.CutPrefix(f, "cipher "); ok {
 			c.cipher = v
 		}
 	}
-	s.mu.Lock()
-	s.clients = append(s.clients, c)
-	s.mu.Unlock()
 	c.mu.Lock()
 	c.startKeyLocked(0)
 	c.mu.Unlock()
@@ -467,7 +476,8 @@ func (k *skey) session() {
 	k.mu.Lock()
 	k.tc = tc
 	k.mu.Unlock()
-	if opts.Push != "" {
+	push := k.c.push
+	if push != "" {
 		cs := tc.ConnectionState()
 		ekm, err := cs.ExportKeyingMaterial("EXPORTER-OpenVPN-datakeys", nil, 256)
 		if err != nil {
@@ -483,8 +493,8 @@ func (k *skey) session() {
 		k.mu.Lock()
 		k.received = append(k.received, strings.TrimRight(string(buf[:n]), "\x00"))
 		k.mu.Unlock()
-		if k.id == 0 && opts.Push != "" && strings.HasPrefix(string(buf[:n]), "PUSH_REQUEST") {
-			if _, err := tc.Write(append([]byte(opts.Push), 0)); err != nil {
+		if k.id == 0 && push != "" && strings.HasPrefix(string(buf[:n]), "PUSH_REQUEST") {
+			if _, err := tc.Write(append([]byte(push), 0)); err != nil {
 				return
 			}
 		}
@@ -550,4 +560,61 @@ func appendString(b []byte, s string) []byte {
 	b = binary.BigEndian.AppendUint16(b, uint16(len(s)+1))
 	b = append(b, s...)
 	return append(b, 0)
+}
+
+// SendUDP sends payload from src to dst as an IPv4 UDP datagram to the
+// latest client, under its newest key with data keys. It reports false
+// when there is no such key.
+func (s *Server) SendUDP(src, dst netip.AddrPort, payload []byte) bool {
+	c := s.last()
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	var k *skey
+	for id := c.newest; ; id-- {
+		if kk := c.keys[id]; kk != nil && kk.sealer != nil {
+			k = kk
+			break
+		}
+		if id == 0 {
+			break
+		}
+	}
+	if k == nil {
+		c.mu.Unlock()
+		return false
+	}
+	pkt, _, err := k.sealer.Seal(datachan.Frame(udp4(src, dst, payload)))
+	c.mu.Unlock()
+	if err != nil {
+		return false
+	}
+	_, err = s.pc.WriteTo(pkt, c.from)
+	return err == nil
+}
+
+// udp4 builds an IPv4 packet holding one UDP datagram, with no UDP
+// checksum, which IPv4 allows.
+func udp4(src, dst netip.AddrPort, payload []byte) []byte {
+	n := 28 + len(payload)
+	p := make([]byte, n)
+	p[0], p[8], p[9] = 0x45, 64, 17
+	binary.BigEndian.PutUint16(p[2:], uint16(n))
+	s4, d4 := src.Addr().As4(), dst.Addr().As4()
+	copy(p[12:], s4[:])
+	copy(p[16:], d4[:])
+	var sum uint32
+	for i := 0; i < 20; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(p[i:]))
+	}
+	for sum > 0xffff {
+		sum = sum&0xffff + sum>>16
+	}
+	binary.BigEndian.PutUint16(p[10:], ^uint16(sum))
+	binary.BigEndian.PutUint16(p[20:], src.Port())
+	binary.BigEndian.PutUint16(p[22:], dst.Port())
+	binary.BigEndian.PutUint16(p[24:], uint16(8+len(payload)))
+	copy(p[28:], payload)
+	return p
 }

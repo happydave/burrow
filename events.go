@@ -23,4 +23,7 @@ const (
 	EventKeyTransition         = api.EventKeyTransition
 	EventCounters              = api.EventCounters
 	EventEnded                 = api.EventEnded
+	EventConnected             = api.EventConnected
+	EventDisconnected          = api.EventDisconnected
+	EventAddressChanged        = api.EventAddressChanged
 )

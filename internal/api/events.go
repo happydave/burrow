@@ -1,6 +1,9 @@
 package api
 
-import "time"
+import (
+	"net/netip"
+	"time"
+)
 
 // EventKind classifies an Event.
 type EventKind string
@@ -20,6 +23,10 @@ const (
 	EventKeyTransition         EventKind = "key transition"
 	EventCounters              EventKind = "counters"
 	EventEnded                 EventKind = "ended"
+	// A Supervisor's own events.
+	EventConnected      EventKind = "connected"
+	EventDisconnected   EventKind = "disconnected"
+	EventAddressChanged EventKind = "address changed"
 )
 
 // Event is one thing that happened in a connection, for observers. Fields
@@ -36,4 +43,7 @@ type Event struct {
 	Lost int
 	// Counters is the tunnel's counters, by name, on a counters event.
 	Counters map[string]int64
+	// Local is the tunnel's pushed address on a connected or address
+	// changed event, and PrevLocal the one before it on address changed.
+	Local, PrevLocal netip.Addr
 }
