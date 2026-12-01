@@ -19,6 +19,10 @@ import (
 //
 // The cases date their attempts by the wall clock, at most three hours
 // back, so a store that prunes against its own clock keeps them.
+//
+// The atomic case races eight reservations for one slot. A store whose
+// check and append are separate steps can still pass it when its calls
+// happen not to overlap, so the case proves atomicity only by failing.
 func Run(t *testing.T, fresh func(t *testing.T) func() burrow.AdmissionStore) {
 	t.Helper()
 	for _, c := range cases {
