@@ -7,6 +7,7 @@ package admission
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"time"
 
@@ -70,28 +71,37 @@ type Record struct {
 	Time    time.Time `json:"time"`
 	Remote  string    `json:"remote"`
 	Outcome Outcome   `json:"outcome"`
+	// Window is the policy window the attempt was reserved under; a store
+	// keeps the record at least that long.
+	Window time.Duration `json:"window,omitempty"`
 }
 
 // Allowed is the guard's decision: whether another attempt may start, given
-// the domain's records, the policy and the time. A pending record counts as
-// refused; a record exactly a window old still counts; a record dated after
-// now (the clock stepped back) has a negative age, so it counts too.
+// the domain's records, the policy and the time. Every record in the window
+// counts except a not-counted one, and an established one unless the policy
+// counts those, so a pending or unknown outcome counts as refused. A record
+// exactly a window old still counts; a record dated after now (the clock
+// stepped back) has a negative age, so it counts too.
 func Allowed(records []Record, p Policy, now time.Time) bool {
 	n := 0
 	for _, r := range records {
 		if now.Sub(r.Time) > p.Window {
 			continue
 		}
-		switch r.Outcome {
-		case Refused, Pending:
+		switch {
+		case r.Outcome == NotCounted:
+		case r.Outcome == Established && !p.CountEstablished:
+		default:
 			n++
-		case Established:
-			if p.CountEstablished {
-				n++
-			}
 		}
 	}
 	return n < p.Limit
+}
+
+// kept reports whether a store keeps r at now: for a day, and for as long
+// as the window it was reserved under.
+func kept(r Record, now time.Time) bool {
+	return now.Sub(r.Time) <= max(keepFor, r.Window)
 }
 
 // Domain is the ban domain of an attempt to remote: the configured domain
@@ -123,11 +133,15 @@ type Store interface {
 // ErrRefused is returned by Reserve when the policy forbids another attempt.
 var ErrRefused = errors.New("admission: attempt refused by policy")
 
+// ErrStoreUnusable marks a store error retrying cannot fix. The Redialer
+// gives up on it; every other store error is retried.
+var ErrStoreUnusable = errors.New("admission: the store cannot work")
+
 // ErrCorruptHistory is returned by the file store for a history file it
 // cannot parse. Attempts are refused until the file is repaired or
 // removed, since ignoring it would undercount.
-var ErrCorruptHistory = errors.New("admission: the history file is not valid")
+var ErrCorruptHistory = fmt.Errorf("%w: the history file is not valid", ErrStoreUnusable)
 
 // ErrFileStoreUnsupported is returned by the file store where flock is not
 // available.
-var ErrFileStoreUnsupported = errors.New("admission: the file store needs flock, which this platform lacks")
+var ErrFileStoreUnsupported = fmt.Errorf("%w: the file store needs flock, which this platform lacks", ErrStoreUnusable)

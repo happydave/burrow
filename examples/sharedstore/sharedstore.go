@@ -26,8 +26,8 @@ import (
 	"github.com/happydave/burrow"
 )
 
-// keepFor is how long the Coordinator keeps a record: longer than any
-// window it serves.
+// keepFor is the least time the Coordinator keeps a record; one reserved
+// under a longer window is kept for that window.
 const keepFor = 24 * time.Hour
 
 // maxBody bounds a request or response body.
@@ -78,6 +78,13 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		switch req.Outcome {
+		case burrow.OutcomeEstablished, burrow.OutcomeRefused, burrow.OutcomeNotCounted:
+		default:
+			// An outcome the guard does not define is refused, not stored.
+			http.Error(w, fmt.Sprintf("unknown outcome %q", req.Outcome), http.StatusBadRequest)
+			return
+		}
 		if !c.complete(req) {
 			http.Error(w, "no record "+req.ID, http.StatusNotFound)
 		}
@@ -93,10 +100,10 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (c *Coordinator) reserve(req reserveRequest) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	cutoff := time.Now().Add(-keepFor)
+	now := time.Now()
 	kept := c.records[:0]
 	for _, r := range c.records {
-		if !r.Time.Before(cutoff) {
+		if now.Sub(r.Time) <= max(keepFor, r.Window) {
 			kept = append(kept, r)
 		}
 	}
@@ -108,7 +115,7 @@ func (c *Coordinator) reserve(req reserveRequest) (string, bool) {
 	_, _ = rand.Read(b)
 	id := hex.EncodeToString(b)
 	c.records = append(c.records, burrow.AdmissionRecord{
-		ID: id, Domain: req.Domain, Remote: req.Remote, Time: req.Now, Outcome: burrow.OutcomePending,
+		ID: id, Domain: req.Domain, Remote: req.Remote, Time: req.Now, Outcome: burrow.OutcomePending, Window: req.Policy.Window,
 	})
 	return id, true
 }

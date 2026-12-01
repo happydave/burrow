@@ -12,6 +12,14 @@ Versions before 1.0 may change the API.
   interface declared in `burrow`, and its documentation states the contract a store keeps.
 - A `Reserve` that fails because the attempt's context has ended is reported as kind `canceled`, not
   `admission refused`.
+- The admission guard counts a record whose outcome it does not know as refused. Before, such a
+  record was not counted.
+- The Redialer gives up on a store error only when it wraps `ErrAdmissionStoreUnusable`, and
+  retries every other one. Before, any error matching `fs.ErrNotExist` or `fs.ErrPermission` ended
+  it.
+- The memory and file stores keep each record for as long as the policy window it was reserved
+  under, if that is longer than a day. A window over 24 hours is honoured.
+- The file store gives up waiting for its lock when the attempt's context ends.
 
 ### Added
 
@@ -33,8 +41,10 @@ Versions before 1.0 may change the API.
   - reads wait through the gap;
   - a write in the gap fails with `ErrNoTunnel`;
   - deadlines carry across.
-- The events `connected`, `disconnected` and `address changed`, and the `Event` fields `Local` and
-  `PrevLocal`.
+- The events `connected`, `disconnected`, `address changed` and `attempt failed`, and the `Event`
+  fields `Local`, `PrevLocal`, `Remote`, `Err` and `Wait`.
+- `ErrAdmissionStoreUnusable`, for a store to mark an error retrying cannot fix, and
+  `AdmissionRecord.Window`.
 
 ## v0.1.0 (2026-11-30)
 

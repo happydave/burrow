@@ -396,10 +396,12 @@ func LoadConfig(path string) (Config, []Ignored, error) {
 // parse and every check are LoadConfig's.
 //
 // A configuration whose paths belong to another machine can be read from
-// where its files really are, by base name:
+// where its files really are, by base name. Cut at either separator, since
+// that machine may write paths with backslashes:
 //
 //	cfg, ignored, err := burrow.ParseConfig(data, func(p string) ([]byte, error) {
-//		return fs.ReadFile(keys, path.Base(p)) // keys is an fs.FS, os.DirFS("keys") say
+//		base := p[strings.LastIndexAny(p, `/\`)+1:]
+//		return fs.ReadFile(keys, base) // keys is an fs.FS, os.DirFS("keys") say
 //	})
 //
 // Key material already in memory needs only a map lookup.

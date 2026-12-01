@@ -28,15 +28,14 @@ func (m *Memory) Reserve(ctx context.Context, domain, remote string, p Policy, n
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// Records older than any window are dropped, as the file store does,
-	// so a long-lived process's history stays bounded.
-	cutoff := now.Add(-keepFor)
-	m.records = slices.DeleteFunc(m.records, func(r Record) bool { return r.Time.Before(cutoff) })
+	// Records past their keep are dropped, as the file store does, so a
+	// long-lived process's history stays bounded.
+	m.records = slices.DeleteFunc(m.records, func(r Record) bool { return !kept(r, now) })
 	if !Allowed(filter(m.records, domain), p, now) {
 		return "", fmt.Errorf("%w: domain %s", ErrRefused, domain)
 	}
 	id := newID()
-	m.records = append(m.records, Record{ID: id, Domain: domain, Time: now, Remote: remote, Outcome: Pending})
+	m.records = append(m.records, Record{ID: id, Domain: domain, Time: now, Remote: remote, Outcome: Pending, Window: p.Window})
 	return id, nil
 }
 

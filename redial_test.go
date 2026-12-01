@@ -3,7 +3,9 @@ package burrow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
+	"net"
 	"syscall"
 	"testing"
 	"time"
@@ -106,11 +108,20 @@ func TestRedialerStopsOnPermanent(t *testing.T) {
 	if _, err := s.r.Next(context.Background()); err != nil || s.calls != 2 {
 		t.Fatalf("a policy refusal is retried: %v after %d calls", err, s.calls)
 	}
-	for _, cause := range []error{admission.ErrFileStoreUnsupported, admission.ErrCorruptHistory, fs.ErrNotExist, fs.ErrPermission} {
+	for _, cause := range []error{admission.ErrFileStoreUnsupported, admission.ErrCorruptHistory,
+		fmt.Errorf("%w: %w", ErrAdmissionStoreUnusable, fs.ErrNotExist)} {
 		broken := &Error{Stage: StageLink, Kind: KindAdmissionRefused, Err: cause}
 		s := newScripted(broken, nil)
 		if _, err := s.r.Next(context.Background()); !errors.Is(err, KindAdmissionRefused) || s.calls != 1 {
 			t.Fatalf("a store that cannot work (%v) is retried: %v after %d calls", cause, err, s.calls)
+		}
+	}
+	// A missing file or socket a store did not mark as unusable may come
+	// back, as a coordinator's socket does across its restart.
+	for _, cause := range []error{fs.ErrNotExist, fs.ErrPermission, &net.OpError{Op: "dial", Net: "unix", Err: syscall.ENOENT}} {
+		s := newScripted(&Error{Stage: StageLink, Kind: KindAdmissionRefused, Err: cause}, nil)
+		if _, err := s.r.Next(context.Background()); err != nil || s.calls != 2 {
+			t.Fatalf("an unmarked store error (%v) is not retried: %v after %d calls", cause, err, s.calls)
 		}
 	}
 	// An I/O error may pass, so it is retried.

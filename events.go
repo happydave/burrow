@@ -26,4 +26,5 @@ const (
 	EventConnected             = api.EventConnected
 	EventDisconnected          = api.EventDisconnected
 	EventAddressChanged        = api.EventAddressChanged
+	EventAttemptFailed         = api.EventAttemptFailed
 )

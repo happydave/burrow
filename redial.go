@@ -3,7 +3,6 @@ package burrow
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"time"
 
 	"github.com/happydave/burrow/internal/admission"
@@ -44,11 +43,9 @@ func permanent(err error) bool {
 		return true
 	}
 	if errors.Is(err, KindAdmissionRefused) {
-		// A policy refusal passes with time, and so may a store's I/O
-		// error. A store that cannot work does not: no flock, a corrupt
-		// history, a missing directory or a permission refused.
-		return errors.Is(err, admission.ErrFileStoreUnsupported) || errors.Is(err, admission.ErrCorruptHistory) ||
-			errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission)
+		// A policy refusal passes with time, and so may any store error
+		// except one the store marks as unusable.
+		return errors.Is(err, admission.ErrStoreUnusable)
 	}
 	return errors.Is(err, KindAuthFailed) || errors.Is(err, KindCertRejected) || errors.Is(err, KindUnsupportedPush) ||
 		errors.Is(err, KindHalted)
@@ -64,6 +61,9 @@ type Redialer struct {
 	connect  func(context.Context, Config) (*Tunnel, error)
 	failures int
 	prev     *Tunnel
+	// onFail, if set, hears each failed connect that will be retried, with
+	// the wait before the next attempt.
+	onFail func(err error, wait time.Duration)
 }
 
 // NewRedialer returns a Redialer for cfg.
@@ -126,5 +126,8 @@ func (r *Redialer) Next(ctx context.Context) (*Tunnel, error) {
 			return nil, err
 		}
 		r.failures++
+		if r.onFail != nil {
+			r.onFail(err, backoff(r.failures, base, maxWait))
+		}
 	}
 }

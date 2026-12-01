@@ -142,8 +142,8 @@ func TestCorruptHistoryRefuses(t *testing.T) {
 func TestMissingDirectoryRefuses(t *testing.T) {
 	needFileLock(t)
 	s := &File{Path: filepath.Join(t.TempDir(), "absent", "history.json")}
-	if _, err := s.Reserve(t.Context(), "d", "r", DefaultPolicy, now); err == nil {
-		t.Fatal("reserve succeeded with no directory for the history")
+	if _, err := s.Reserve(t.Context(), "d", "r", DefaultPolicy, now); !errors.Is(err, ErrStoreUnusable) {
+		t.Fatalf("reserve with no directory for the history: %v, want ErrStoreUnusable", err)
 	}
 }
 
@@ -219,5 +219,67 @@ func TestDoneContextWritesNothing(t *testing.T) {
 				t.Fatalf("records %+v after a Reserve with a done context, want none", rs)
 			}
 		})
+	}
+}
+
+func TestLongWindowIsKept(t *testing.T) {
+	long := Policy{Limit: 3, Window: 48 * time.Hour}
+	at := now.Add(-30 * time.Hour)
+	for name, mk := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			s := mk()
+			for range 3 {
+				id, err := s.Reserve(t.Context(), "d", "r", long, at)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = s.Complete(t.Context(), id, Refused)
+			}
+			if _, err := s.Reserve(t.Context(), "d", "r", long, now); !errors.Is(err, ErrRefused) {
+				t.Fatalf("three refusals 30 h old under a 48 h window: %v, want refused", err)
+			}
+		})
+	}
+}
+
+func TestUnknownOutcomeCounts(t *testing.T) {
+	rs := []Record{{Time: now, Outcome: "Refused"}, {Time: now, Outcome: ""}, {Time: now, Outcome: NotCounted}}
+	if Allowed(rs, Policy{Limit: 2, Window: time.Hour}, now) {
+		t.Fatal("two records with unknown outcomes left room under a limit of 2")
+	}
+	if !Allowed(rs, Policy{Limit: 3, Window: time.Hour}, now) {
+		t.Fatal("a not-counted record was counted")
+	}
+}
+
+func TestFileStoreLockHonoursTheContext(t *testing.T) {
+	needFileLock(t)
+	path := filepath.Join(t.TempDir(), "history.json")
+	holder, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	release, err := flock(t.Context(), holder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	s := &File{Path: path, Now: fixedNow}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	out := make(chan error, 1)
+	go func() { _, err := s.Reserve(ctx, "d", "r", DefaultPolicy, now); out <- err }()
+	select {
+	case err := <-out:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Reserve against a held lock: %v, want the context's deadline", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Reserve waited on a held lock past its context")
+	}
+	release()
+	if rs, _ := s.Records(t.Context(), "d"); len(rs) != 0 {
+		t.Fatalf("records %+v after a Reserve that gave up, want none", rs)
 	}
 }

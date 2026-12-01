@@ -27,6 +27,7 @@ const (
 	EventConnected      EventKind = "connected"
 	EventDisconnected   EventKind = "disconnected"
 	EventAddressChanged EventKind = "address changed"
+	EventAttemptFailed  EventKind = "attempt failed"
 )
 
 // Event is one thing that happened in a connection, for observers. Fields
@@ -46,4 +47,11 @@ type Event struct {
 	// Local is the tunnel's pushed address on a connected or address
 	// changed event, and PrevLocal the one before it on address changed.
 	Local, PrevLocal netip.Addr
+	// Remote is the server on a connected event.
+	Remote netip.AddrPort
+	// Err is why a tunnel ended on disconnected (nil after Close), or why
+	// an attempt failed on attempt failed.
+	Err error
+	// Wait is the backoff before the next attempt, on attempt failed.
+	Wait time.Duration
 }

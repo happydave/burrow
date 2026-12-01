@@ -95,26 +95,30 @@ type Dialer interface {
 // the now it is given and not its own clock, and then, as one atomic step
 // with respect to every other Reserve on the same history, either refuses
 // or appends a pending record with a new non-empty ID, the domain, the
-// remote and now. A refusal wraps ErrAdmissionRefused and adds no record.
+// remote, now and the policy's window. A refusal wraps ErrAdmissionRefused
+// and adds no record.
 // Reserve returns promptly once ctx is done. Any error from Reserve stops
 // the attempt before a packet is sent; it is reported as kind
 // KindAdmissionRefused at the link stage, or KindCanceled when the
 // attempt's context has ended.
 //
 // A pending record counts as refused until it leaves the window, so an
-// attempt whose process died still counts. Complete sets the outcome of
+// attempt whose process died still counts, and so does a record whose
+// outcome is not one of the Outcome values. Complete sets the outcome of
 // the record with that ID, and an unknown ID is an error. burrow calls it
 // once per reserved attempt, with a context that is not canceled with the
 // attempt but is bounded at a few seconds. Records returns a domain's
 // records in any order; a domain with none returns none and no error.
 //
-// A store may drop records older than the longest window it serves; the
-// stores in this package keep a day. A history shared across hosts relies
-// on their clocks agreeing to within a small part of the window.
+// A store may drop a record once it is older than both a day and the
+// record's Window. A history shared across hosts relies on their clocks
+// agreeing to within a small part of the window.
 //
 // The Redialer waits and tries again after a refusal or a store error. It
-// gives up on an error wrapping fs.ErrNotExist or fs.ErrPermission, and
-// on the file store's corrupt history or missing flock.
+// gives up only on an error wrapping ErrAdmissionStoreUnusable, which a
+// store returns when retrying cannot help; the file store does so for a
+// missing directory, a refused permission, a corrupt history and a
+// platform without flock.
 type AdmissionStore interface {
 	Reserve(ctx context.Context, domain, remote string, p AdmissionPolicy, now time.Time) (id string, err error)
 	Complete(ctx context.Context, id string, o AdmissionOutcome) error
@@ -148,10 +152,16 @@ const (
 // allows no further attempt.
 var ErrAdmissionRefused = admission.ErrRefused
 
+// ErrAdmissionStoreUnusable is the error a store wraps when it cannot work
+// and retrying will not help. The Redialer gives up on it.
+var ErrAdmissionStoreUnusable = admission.ErrStoreUnusable
+
 // AdmissionAllowed is the guard's decision: whether another attempt may
-// start, given a domain's records, the policy and the time. A pending
-// record counts as refused, a record exactly a window old still counts,
-// and one dated after now counts.
+// start, given a domain's records, the policy and the time. Every record in
+// the window counts except a not-counted one, and an established one
+// unless the policy counts those: a pending or unknown outcome counts as
+// refused. A record exactly a window old still counts, and one dated after
+// now counts.
 func AdmissionAllowed(records []AdmissionRecord, p AdmissionPolicy, now time.Time) bool {
 	return admission.Allowed(records, p, now)
 }

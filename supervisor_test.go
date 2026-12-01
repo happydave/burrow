@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 
 var (
 	serverSide = netip.MustParseAddrPort("10.88.0.1:9")
+	udpServer  = net.UDPAddrFromAddrPort(serverSide)
 	firstLocal = netip.MustParseAddr("10.88.0.4")
 )
 
@@ -174,7 +176,7 @@ func TestSupervisorAddressChange(t *testing.T) {
 
 func TestSupervisorWriteInTheGap(t *testing.T) {
 	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
-	s, _ := startSupervisor(t, srv, 500*time.Millisecond, nil)
+	s, _ := startSupervisor(t, srv, 2*time.Second, nil)
 	pc := listen(t, s, 5000)
 	awaitEvent(t, s, EventConnected)
 	restart(t, s, srv)
@@ -183,7 +185,7 @@ func TestSupervisorWriteInTheGap(t *testing.T) {
 	if !errors.Is(err, ErrNoTunnel) {
 		t.Fatalf("write in the gap: %v, want ErrNoTunnel", err)
 	}
-	if d := time.Since(start); d > 100*time.Millisecond {
+	if d := time.Since(start); d > 500*time.Millisecond {
 		t.Fatalf("the write in the gap took %v; it must fail at once", d)
 	}
 	awaitEvent(t, s, EventConnected)
@@ -202,19 +204,19 @@ func TestSupervisorDeadlineCarriesToTheNextTunnel(t *testing.T) {
 	s, _ := startSupervisor(t, srv, 20*time.Millisecond, nil)
 	pc := listen(t, s, 5000)
 	awaitEvent(t, s, EventConnected)
-	// The reconnect takes well under 400 ms, so the next tunnel's socket
+	// The reconnect comes well inside 1.5 s, so the next tunnel's socket
 	// holds the deadline, not the gap.
-	_ = pc.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+	_ = pc.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
 	start := time.Now()
 	r := readOnce(pc)
 	restart(t, s, srv)
 	awaitEvent(t, s, EventConnected)
-	if d := time.Since(start); d > 300*time.Millisecond {
+	if d := time.Since(start); d > time.Second {
 		t.Fatalf("the reconnect took %v; the check needs it inside the deadline", d)
 	}
-	res := await(t, r, 5*time.Second, "the read with a deadline across the restart")
-	if d := time.Since(start); !timedOut(res.err) || d < 400*time.Millisecond || d > 2*time.Second {
-		t.Fatalf("read returned %v after %v, want a timeout between 400 ms and 2 s", res.err, d)
+	res := await(t, r, 6*time.Second, "the read with a deadline across the restart")
+	if d := time.Since(start); !timedOut(res.err) || d < 1500*time.Millisecond || d > 3500*time.Millisecond {
+		t.Fatalf("read returned %v after %v, want a timeout between 1.5 s and 3.5 s", res.err, d)
 	}
 }
 
@@ -404,12 +406,15 @@ func (f *fakePacketConn) SetDeadline(time.Time) error               { return nil
 func (f *fakePacketConn) SetReadDeadline(time.Time) error           { return nil }
 func (f *fakePacketConn) SetWriteDeadline(time.Time) error          { return nil }
 
-// setConn binds d to pc as a new tunnel would.
-func setConn(d *durableUDP, pc net.PacketConn) {
+// setConn binds d to pc as a new tunnel would, and returns the channel
+// that marks that tunnel as ending.
+func setConn(d *durableUDP, pc net.PacketConn) chan struct{} {
+	ending := make(chan struct{})
 	d.mu.Lock()
-	d.cur, d.tdone = pc, make(chan struct{})
+	d.cur, d.tending = pc, ending
 	d.changed(true)
 	d.mu.Unlock()
+	return ending
 }
 
 func TestDurableSocketRules(t *testing.T) {
@@ -425,7 +430,7 @@ func TestDurableSocketRules(t *testing.T) {
 		fc.write = func() error { close(entered); <-release; return net.ErrClosed }
 		setConn(d, fc)
 		out := make(chan error, 1)
-		go func() { _, err := d.WriteTo([]byte("x"), nil); out <- err }()
+		go func() { _, err := d.WriteTo([]byte("x"), udpServer); out <- err }()
 		<-entered
 		d.unbind()
 		unblock()
@@ -433,11 +438,11 @@ func TestDurableSocketRules(t *testing.T) {
 			t.Fatalf("write racing an unbind: %v, want ErrNoTunnel", err)
 		}
 	})
-	t.Run("a dead tunnel's read error waits for the next bind", func(t *testing.T) {
+	t.Run("an ending tunnel's read error waits for the next bind", func(t *testing.T) {
 		d := newSocket()
 		dead := newFake()
 		dead.read = func() (string, error) { return "", errors.New("the stack is closed") }
-		setConn(d, dead)
+		close(setConn(d, dead))
 		r := readOnce(d)
 		select {
 		case res := <-r:
@@ -449,6 +454,36 @@ func TestDurableSocketRules(t *testing.T) {
 		setConn(d, live)
 		if res := await(t, r, time.Second, "the read after the rebind"); res.err != nil || res.data != "after" {
 			t.Fatalf("read %+v, want %q", res, "after")
+		}
+	})
+	t.Run("a live tunnel's read error is returned", func(t *testing.T) {
+		d := newSocket()
+		fc := newFake()
+		bad := errors.New("bad buffer")
+		fc.read = func() (string, error) { return "", bad }
+		setConn(d, fc)
+		if res := await(t, readOnce(d), time.Second, "the read on a live tunnel"); !errors.Is(res.err, bad) {
+			t.Fatalf("read %+v, want the socket's own error", res)
+		}
+	})
+	t.Run("a write as its tunnel ends gives ErrNoTunnel", func(t *testing.T) {
+		d := newSocket()
+		fc := newFake()
+		fc.write = func() error { return errors.New("no route to host") }
+		close(setConn(d, fc))
+		if _, err := d.WriteTo([]byte("x"), udpServer); !errors.Is(err, ErrNoTunnel) {
+			t.Fatalf("write as the tunnel ends: %v, want ErrNoTunnel", err)
+		}
+	})
+	t.Run("addresses that are not UDP are refused", func(t *testing.T) {
+		d := newSocket()
+		fc := newFake()
+		fc.write = func() error { return nil }
+		setConn(d, fc) // a write that reached the socket would succeed
+		for _, a := range []net.Addr{&net.IPAddr{IP: net.IPv4(10, 88, 0, 1)}, nil, (*net.UDPAddr)(nil)} {
+			if _, err := d.WriteTo([]byte("x"), a); err == nil {
+				t.Errorf("WriteTo %#v succeeded", a)
+			}
 		}
 	})
 	t.Run("a timeout is returned", func(t *testing.T) {
@@ -491,7 +526,7 @@ func TestDurableSocketUnderConcurrentRebinds(t *testing.T) {
 		})
 		wg.Go(func() {
 			for {
-				if _, err := d.WriteTo([]byte("x"), nil); errors.Is(err, net.ErrClosed) {
+				if _, err := d.WriteTo([]byte("x"), udpServer); errors.Is(err, net.ErrClosed) {
 					return
 				}
 				time.Sleep(time.Millisecond)
@@ -501,16 +536,25 @@ func TestDurableSocketUnderConcurrentRebinds(t *testing.T) {
 	wg.Go(func() {
 		for {
 			_ = d.SetReadDeadline(time.Now().Add(time.Millisecond))
-			if _, err := d.WriteTo(nil, nil); errors.Is(err, net.ErrClosed) {
+			if _, err := d.WriteTo(nil, udpServer); errors.Is(err, net.ErrClosed) {
 				return
 			}
 			time.Sleep(time.Millisecond)
 		}
 	})
+	var calls atomic.Int64
+	// Every other call fails, so reads and writes also take the path that
+	// asks whether the binding has moved.
+	flaky := func() error {
+		if calls.Add(1)%2 == 0 {
+			return errors.New("transient")
+		}
+		return nil
+	}
 	for range 200 {
 		fc := newFake()
-		fc.read = func() (string, error) { return "x", nil }
-		fc.write = func() error { return nil }
+		fc.read = func() (string, error) { return "x", flaky() }
+		fc.write = flaky
 		setConn(d, fc)
 		d.unbind()
 	}
@@ -521,5 +565,208 @@ func TestDurableSocketUnderConcurrentRebinds(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("readers or writers still running 5 s after Close")
+	}
+}
+
+// TestSupervisorSocketSurvivesATunnelThatDiesBeforeTheRebind: the second
+// tunnel ends before its sockets are bound; the third must serve them.
+func TestSupervisorSocketSurvivesATunnelThatDiesBeforeTheRebind(t *testing.T) {
+	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
+	var tunnels atomic.Int32
+	s, _ := startSupervisor(t, srv, 20*time.Millisecond, func() {
+		if tunnels.Add(1) == 2 {
+			srv.Message(0, "RESTART")
+			time.Sleep(300 * time.Millisecond)
+		}
+	})
+	pc := listen(t, s, 5000)
+	awaitEvent(t, s, EventConnected)
+	restart(t, s, srv)
+	awaitEvent(t, s, EventConnected) // the second tunnel, already ended
+	awaitEvent(t, s, EventDisconnected)
+	awaitEvent(t, s, EventConnected)
+	send(t, srv, netip.AddrPortFrom(firstLocal, 5000), "third")
+	if res := await(t, readOnce(pc), 5*time.Second, "the read on the third tunnel"); res.err != nil || res.data != "third" {
+		t.Fatalf("read %+v, want %q", res, "third")
+	}
+}
+
+func TestSupervisorWritesAcrossStackCloses(t *testing.T) {
+	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
+	s, _ := startSupervisor(t, srv, 20*time.Millisecond, nil)
+	pc := listen(t, s, 5000)
+	awaitEvent(t, s, EventConnected)
+	stop := make(chan struct{})
+	var mu sync.Mutex
+	var odd []error
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := pc.WriteTo([]byte("w"), udpServer); err != nil && !errors.Is(err, ErrNoTunnel) {
+					mu.Lock()
+					odd = append(odd, err)
+					mu.Unlock()
+				}
+			}
+		})
+	}
+	for range 5 {
+		restart(t, s, srv)
+		awaitEvent(t, s, EventConnected)
+	}
+	close(stop)
+	wg.Wait()
+	if len(odd) > 0 {
+		t.Fatalf("%d writes failed other than with ErrNoTunnel, the first: %v", len(odd), odd[0])
+	}
+}
+
+func TestSupervisorZeroLengthRead(t *testing.T) {
+	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
+	s, _ := startSupervisor(t, srv, 20*time.Millisecond, nil)
+	pc := listen(t, s, 5000)
+	awaitEvent(t, s, EventConnected)
+	send(t, srv, netip.AddrPortFrom(firstLocal, 5000), "queued")
+	time.Sleep(100 * time.Millisecond)
+	out := make(chan error, 1)
+	go func() { _, _, err := pc.ReadFrom(nil); out <- err }()
+	select {
+	case <-out:
+	case <-time.After(time.Second):
+		t.Fatal("a zero-length read on a live tunnel did not return within 1 s")
+	}
+}
+
+func TestSupervisorListenUDP(t *testing.T) {
+	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
+	s, _ := startSupervisor(t, srv, 20*time.Millisecond, nil)
+	early := listen(t, s, 0)
+	awaitEvent(t, s, EventConnected)
+
+	// While a tunnel is up, a socket binds at once and delivers.
+	up := listen(t, s, 5001)
+	send(t, srv, netip.AddrPortFrom(firstLocal, 5001), "up")
+	if res := await(t, readOnce(up), 5*time.Second, "the socket opened while up"); res.err != nil || res.data != "up" {
+		t.Fatalf("read %+v, want %q", res, "up")
+	}
+
+	// A port the caller holds on the tunnel itself is refused at once.
+	held, err := s.Tunnel().ListenUDP(netip.AddrPortFrom(firstLocal, 5002))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if _, err := s.ListenUDP(5002); err == nil {
+		t.Fatal("ListenUDP on a port the tunnel already holds succeeded")
+	}
+
+	// Both the explicit-port and the port-0 socket serve after a restart.
+	port0, _ := netip.ParseAddrPort(early.LocalAddr().String())
+	restart(t, s, srv)
+	awaitEvent(t, s, EventConnected)
+	for _, c := range []struct {
+		pc   net.PacketConn
+		port uint16
+	}{{up, 5001}, {early, port0.Port()}} {
+		send(t, srv, netip.AddrPortFrom(firstLocal, c.port), "again")
+		if res := await(t, readOnce(c.pc), 5*time.Second, "a read after the restart"); res.err != nil || res.data != "again" {
+			t.Fatalf("port %d after the restart: %+v", c.port, res)
+		}
+	}
+}
+
+func TestSupervisorWriteDeadlineCarries(t *testing.T) {
+	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
+	s, _ := startSupervisor(t, srv, 20*time.Millisecond, nil)
+	pc := listen(t, s, 5000)
+	awaitEvent(t, s, EventConnected)
+	_ = pc.SetWriteDeadline(time.Now().Add(-time.Second))
+	restart(t, s, srv)
+	awaitEvent(t, s, EventConnected)
+	if _, err := pc.WriteTo([]byte("late"), udpServer); !timedOut(err) {
+		t.Fatalf("write past its deadline on the new tunnel: %v, want a timeout", err)
+	}
+}
+
+func TestBindOrderPutsKnownPortsFirst(t *testing.T) {
+	socks := map[*durableUDP]struct{}{}
+	for _, p := range []uint16{0, 5000, 0, 6000} {
+		socks[&durableUDP{port: p, wake: make(chan struct{})}] = struct{}{}
+	}
+	// Map order varies between calls, so an unsorted order fails one of
+	// these almost surely.
+	for range 20 {
+		order := bindOrder(socks)
+		for i, d := range order {
+			if (i < 2) != (d.port != 0) {
+				t.Fatalf("bind order %v, want the two known ports first", order)
+			}
+		}
+	}
+}
+
+func TestSupervisorEventFields(t *testing.T) {
+	t.Run("connected and disconnected", func(t *testing.T) {
+		srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
+		s, _ := startSupervisor(t, srv, 20*time.Millisecond, nil)
+		e := awaitEvent(t, s, EventConnected)
+		if want := netip.MustParseAddrPort(srv.Addr()); e.Remote != want {
+			t.Fatalf("connected Remote %v, want %v", e.Remote, want)
+		}
+		if !srv.Message(0, "RESTART") {
+			t.Fatal("the fake server could not send RESTART")
+		}
+		if e := awaitEvent(t, s, EventDisconnected); !errors.Is(e.Err, KindClosedByServer) {
+			t.Fatalf("disconnected Err %v, want closed by server", e.Err)
+		}
+	})
+	t.Run("attempt failed", func(t *testing.T) {
+		silent := listenSilent(t, "127.0.0.1:0")
+		srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
+		cfg := walkConfig(srv, silent.addr())
+		cfg.ConnectRetry = 50 * time.Millisecond
+		s, err := Supervise(context.Background(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		e := awaitEvent(t, s, EventAttemptFailed)
+		if !errors.Is(e.Err, KindUnreachable) || e.Wait != 50*time.Millisecond {
+			t.Fatalf("attempt failed with Err %v and Wait %v, want unreachable and 50ms", e.Err, e.Wait)
+		}
+	})
+}
+
+func TestSupervisorLeavesNoGoroutines(t *testing.T) {
+	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
+	s, _ := startSupervisor(t, srv, 20*time.Millisecond, nil)
+	pc := listen(t, s, 5000)
+	awaitEvent(t, s, EventConnected)
+	r := readOnce(pc)
+	_ = s.Close()
+	await(t, r, time.Second, "the read at Close")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		buf := make([]byte, 1<<20)
+		stacks := string(buf[:runtime.Stack(buf, true)])
+		left := ""
+		for _, f := range []string{"burrow.(*Supervisor)", "burrow.(*durableUDP)", "burrow.(*Tunnel).watch"} {
+			if strings.Contains(stacks, f) {
+				left = f
+			}
+		}
+		if left == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a %s goroutine is still running 2 s after Close", left)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

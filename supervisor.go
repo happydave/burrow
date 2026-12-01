@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -68,6 +69,9 @@ func supervise(ctx context.Context, cfg Config, beforeRebind func()) (*Superviso
 
 func (s *Supervisor) run(parent, ctx context.Context) {
 	r := NewRedialer(s.cfg)
+	r.onFail = func(err error, wait time.Duration) {
+		s.forward(Event{Kind: EventAttemptFailed, Time: time.Now(), Reason: err.Error(), Err: err, Wait: wait})
+	}
 	var err error
 	for {
 		tn, nerr := r.Next(ctx)
@@ -127,12 +131,13 @@ func (s *Supervisor) up(tn *Tunnel) {
 	s.mu.Lock()
 	prev := s.local
 	s.tunnel, s.local = tn, tn.LocalAddr()
-	for d := range s.sockets {
-		d.bind(tn)
+	for _, d := range bindOrder(s.sockets) {
+		_ = d.bind(tn)
 	}
 	s.mu.Unlock()
 	s.drain(tn)
-	s.forward(Event{Kind: EventConnected, Time: time.Now(), Stage: StageEstablished, Reason: tn.RemoteAddr().String(), Local: tn.LocalAddr()})
+	s.forward(Event{Kind: EventConnected, Time: time.Now(), Stage: StageEstablished, Reason: tn.RemoteAddr().String(),
+		Remote: tn.RemoteAddr(), Local: tn.LocalAddr()})
 	if prev.IsValid() && prev != tn.LocalAddr() {
 		s.forward(Event{Kind: EventAddressChanged, Time: time.Now(), Stage: StageEstablished, PrevLocal: prev, Local: tn.LocalAddr()})
 	}
@@ -148,11 +153,11 @@ func (s *Supervisor) down(tn *Tunnel) {
 	}
 	s.mu.Unlock()
 	s.drain(tn)
-	reason := "closed"
-	if err := tn.Err(); err != nil {
+	reason, err := "closed", tn.Err()
+	if err != nil {
 		reason = err.Error()
 	}
-	s.forward(Event{Kind: EventDisconnected, Time: time.Now(), Reason: reason})
+	s.forward(Event{Kind: EventDisconnected, Time: time.Now(), Reason: reason, Err: err})
 }
 
 func (s *Supervisor) drain(tn *Tunnel) {
@@ -247,11 +252,33 @@ func (s *Supervisor) ListenUDP(port uint16) (net.PacketConn, error) {
 		}
 	}
 	d := &durableUDP{s: s, port: port, wake: make(chan struct{})}
-	s.sockets[d] = struct{}{}
 	if s.tunnel != nil {
-		d.bind(s.tunnel)
+		if err := d.bind(s.tunnel); err != nil {
+			return nil, err
+		}
 	}
+	s.sockets[d] = struct{}{}
 	return d, nil
+}
+
+// bindOrder lists the sockets with a known port first, so a port-0
+// socket's new port cannot take one another socket will ask for.
+func bindOrder(socks map[*durableUDP]struct{}) []*durableUDP {
+	out := make([]*durableUDP, 0, len(socks))
+	for d := range socks {
+		out = append(out, d)
+	}
+	slices.SortStableFunc(out, func(a, b *durableUDP) int {
+		az, bz := a.boundPort() == 0, b.boundPort() == 0
+		switch {
+		case az == bz:
+			return 0
+		case bz:
+			return -1
+		}
+		return 1
+	})
+	return out
 }
 
 func (s *Supervisor) remove(d *durableUDP) {
@@ -265,17 +292,21 @@ func (s *Supervisor) remove(d *durableUDP) {
 type durableUDP struct {
 	s *Supervisor
 
-	mu    sync.Mutex
-	port  uint16 // requested, then bound
-	cur   net.PacketConn
-	tdone <-chan struct{} // cur's tunnel's Done
-	local netip.AddrPort
-	gen   uint64        // counts binds and unbinds
-	wake  chan struct{} // closed and replaced on any change
-	rdl   time.Time
-	wdl   time.Time
-	shut  bool
-	err   error // the end, or a failed bind
+	mu      sync.Mutex
+	port    uint16 // requested, then bound
+	cur     net.PacketConn
+	tending <-chan struct{} // cur's tunnel is ending
+	local   netip.AddrPort
+	gen     uint64        // counts binds and unbinds
+	wake    chan struct{} // closed and replaced on any change
+	rdl     time.Time
+	wdl     time.Time
+	shut    bool
+	err     error // the Supervisor's end
+	// bindErr is a failed bind on a live tunnel; it holds until that
+	// tunnel ends (bindEnding).
+	bindErr    error
+	bindEnding <-chan struct{}
 }
 
 // changed wakes waiters; with mu held.
@@ -293,17 +324,36 @@ func (d *durableUDP) boundPort() uint16 {
 	return d.port
 }
 
-func (d *durableUDP) bind(tn *Tunnel) {
+func closedCh(c <-chan struct{}) bool {
+	if c == nil {
+		return false
+	}
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
+}
+
+// bind binds d on tn. A failure on a tunnel that is ending leaves d
+// unbound for the next tunnel and is not an error; on a live tunnel the
+// error is returned and holds until that tunnel ends.
+func (d *durableUDP) bind(tn *Tunnel) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.shut || d.err != nil {
-		return
+		return nil
 	}
+	d.bindErr, d.bindEnding = nil, nil
 	pc, err := tn.ListenUDP(netip.AddrPortFrom(tn.LocalAddr(), d.port))
 	if err != nil {
-		d.err = fmt.Errorf("burrow: binding UDP port %d: %w", d.port, err)
 		d.changed(true)
-		return
+		if closedCh(tn.ending) {
+			return nil
+		}
+		d.bindErr, d.bindEnding = fmt.Errorf("burrow: binding UDP port %d: %w", d.port, err), tn.ending
+		return d.bindErr
 	}
 	local, _ := netip.ParseAddrPort(pc.LocalAddr().String())
 	d.port = local.Port()
@@ -313,18 +363,20 @@ func (d *durableUDP) bind(tn *Tunnel) {
 	if !d.wdl.IsZero() {
 		_ = pc.SetWriteDeadline(d.wdl)
 	}
-	d.cur, d.tdone, d.local = pc, tn.Done(), local
+	d.cur, d.tending, d.local = pc, tn.ending, local
 	d.changed(true)
+	return nil
 }
 
 func (d *durableUDP) unbind() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.bindErr, d.bindEnding = nil, nil
 	if d.cur != nil {
 		_ = d.cur.Close()
-		d.cur, d.tdone = nil, nil
-		d.changed(true)
+		d.cur, d.tending = nil, nil
 	}
+	d.changed(true)
 }
 
 func (d *durableUDP) end(err error) {
@@ -335,13 +387,13 @@ func (d *durableUDP) end(err error) {
 	}
 	if d.cur != nil {
 		_ = d.cur.Close()
-		d.cur, d.tdone = nil, nil
+		d.cur, d.tending = nil, nil
 	}
 	d.changed(true)
 }
 
 // state is what a read or write acts on, or the error that stops it.
-func (d *durableUDP) state(op string) (cur net.PacketConn, tdone <-chan struct{}, wake chan struct{}, gen uint64, err error) {
+func (d *durableUDP) state(op string) (cur net.PacketConn, tending <-chan struct{}, wake chan struct{}, gen uint64, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	switch {
@@ -349,8 +401,19 @@ func (d *durableUDP) state(op string) (cur net.PacketConn, tdone <-chan struct{}
 		return nil, nil, nil, 0, d.opErr(op, net.ErrClosed)
 	case d.err != nil:
 		return nil, nil, nil, 0, d.opErr(op, d.err)
+	case d.cur == nil && d.bindErr != nil && !closedCh(d.bindEnding):
+		return nil, nil, nil, 0, d.opErr(op, d.bindErr)
 	}
-	return d.cur, d.tdone, d.wake, d.gen, nil
+	return d.cur, d.tending, d.wake, d.gen, nil
+}
+
+// gone reports whether cur's tunnel is ending or d's binding has moved on
+// since gen: an error from cur is then the tunnel's end.
+func (d *durableUDP) gone(tending <-chan struct{}, gen uint64) bool {
+	d.mu.Lock()
+	moved := d.gen != gen
+	d.mu.Unlock()
+	return moved || closedCh(tending)
 }
 
 func (d *durableUDP) opErr(op string, err error) error {
@@ -382,7 +445,7 @@ func (d *durableUDP) wait(wake chan struct{}) error {
 
 func (d *durableUDP) ReadFrom(b []byte) (int, net.Addr, error) {
 	for {
-		cur, _, wake, gen, err := d.state("read")
+		cur, tending, wake, gen, err := d.state("read")
 		if err != nil {
 			return 0, nil, err
 		}
@@ -399,8 +462,10 @@ func (d *durableUDP) ReadFrom(b []byte) (int, net.Addr, error) {
 		if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
 			return n, addr, err
 		}
-		// Any other error is the tunnel's end, which the read waits out
-		// until the socket is rebound, closed or ended.
+		if !d.gone(tending, gen) {
+			return n, addr, err
+		}
+		// The tunnel's end: wait for the next binding, a close or the end.
 		d.mu.Lock()
 		same, wake := d.gen == gen, d.wake
 		d.mu.Unlock()
@@ -413,7 +478,10 @@ func (d *durableUDP) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func (d *durableUDP) WriteTo(b []byte, addr net.Addr) (int, error) {
-	cur, tdone, _, gen, err := d.state("write")
+	if ua, ok := addr.(*net.UDPAddr); !ok || ua == nil {
+		return 0, d.opErr("write", fmt.Errorf("burrow: %T is not a *net.UDPAddr", addr))
+	}
+	cur, tending, _, gen, err := d.state("write")
 	if err != nil {
 		return 0, err
 	}
@@ -427,15 +495,7 @@ func (d *durableUDP) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
 		return n, err
 	}
-	d.mu.Lock()
-	moved := d.gen != gen
-	d.mu.Unlock()
-	select {
-	case <-tdone:
-		moved = true
-	default:
-	}
-	if moved {
+	if d.gone(tending, gen) {
 		return 0, d.opErr("write", ErrNoTunnel)
 	}
 	return n, err
@@ -450,7 +510,7 @@ func (d *durableUDP) Close() error {
 	d.shut = true
 	if d.cur != nil {
 		_ = d.cur.Close()
-		d.cur, d.tdone = nil, nil
+		d.cur, d.tending = nil, nil
 	}
 	d.changed(true)
 	d.mu.Unlock()

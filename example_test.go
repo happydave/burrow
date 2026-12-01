@@ -8,8 +8,8 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/happydave/burrow"
@@ -70,7 +70,8 @@ func ExampleParseConfig() {
 	}
 	keys := os.DirFS("device/keys")
 	cfg, _, err := burrow.ParseConfig(data, func(p string) ([]byte, error) {
-		return fs.ReadFile(keys, path.Base(p))
+		// The base name, cut at either separator: the paths may be Windows ones.
+		return fs.ReadFile(keys, p[strings.LastIndexAny(p, `/\`)+1:])
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -95,9 +96,14 @@ func ExampleSupervise() {
 		log.Fatal(err)
 	}
 	go func() {
-		for e := range s.Events() {
-			if e.Kind == burrow.EventAddressChanged {
-				log.Printf("now at %v (was %v): announce it", e.Local, e.PrevLocal)
+		for {
+			select {
+			case e := <-s.Events():
+				if e.Kind == burrow.EventAddressChanged {
+					log.Printf("now at %v (was %v): announce it", e.Local, e.PrevLocal)
+				}
+			case <-s.Done():
+				return
 			}
 		}
 	}()
@@ -105,7 +111,7 @@ func ExampleSupervise() {
 	for {
 		n, from, err := pc.ReadFrom(buf)
 		if err != nil {
-			log.Fatal(err) // the supervisor ended: s.Err() says why
+			log.Fatal(err) // closed, or the supervisor ended: s.Err() says why
 		}
 		_, _ = pc.WriteTo(buf[:n], from)
 	}

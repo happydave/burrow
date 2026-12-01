@@ -85,3 +85,22 @@ func TestNoInternalImports(t *testing.T) {
 		t.Fatalf("checked %d files, want the package and its tests", n)
 	}
 }
+
+func TestCoordinatorRefusesAnUnknownOutcome(t *testing.T) {
+	srv := httptest.NewServer(&sharedstore.Coordinator{})
+	t.Cleanup(srv.Close)
+	c := &sharedstore.Client{URL: srv.URL}
+	id, err := c.Reserve(t.Context(), "d", "192.0.2.1:1194", burrow.DefaultAdmissionPolicy, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range []burrow.AdmissionOutcome{"Refused", "", burrow.OutcomePending} {
+		if err := c.Complete(t.Context(), id, o); err == nil {
+			t.Errorf("Complete with outcome %q succeeded", o)
+		}
+	}
+	rs, err := c.Records(t.Context(), "d")
+	if err != nil || len(rs) != 1 || rs[0].Outcome != burrow.OutcomePending {
+		t.Fatalf("records %+v, %v; want the attempt still pending", rs, err)
+	}
+}

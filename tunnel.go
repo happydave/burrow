@@ -119,6 +119,7 @@ type Tunnel struct {
 	lost       int // since the last delivered event
 	lostTotal  int64
 	closed     chan struct{}
+	ending     chan struct{} // closed before the stack is torn down
 	done       chan struct{}
 	closeOnce  sync.Once
 	errMu      sync.Mutex
@@ -212,7 +213,7 @@ const (
 
 func newTunnel(log *slog.Logger) *Tunnel {
 	return &Tunnel{log: log, events: make(chan Event, EventQueue),
-		closed: make(chan struct{}), done: make(chan struct{}), now: time.Now}
+		closed: make(chan struct{}), ending: make(chan struct{}), done: make(chan struct{}), now: time.Now}
 }
 
 // start joins the tunnel to an established session: with a network stack
@@ -270,6 +271,7 @@ loop:
 			break loop
 		}
 	}
+	close(t.ending)
 	_ = t.sess.Close()
 	if t.stack != nil {
 		t.stack.close()

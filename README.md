@@ -49,10 +49,10 @@ A long-lived caller can let a `Supervisor` own the reconnect loop. `Supervise` s
 `ListenUDP` returns a `net.PacketConn` that each new tunnel rebinds at the tunnel's pushed address,
 on the same port. A read waits through the gap between tunnels. A write in the gap fails at once
 with `ErrNoTunnel` and is not queued. Deadlines carry across reconnects. The Supervisor's events
-include every tunnel's own, plus `connected`, `disconnected` and `address changed` with the old and
-new address. Sockets are rebound before those events are sent, so a caller that re-announces its
-address on them is already listening there. TCP and `DialContext` stay on the current tunnel
-(`Supervisor.Tunnel`).
+include every tunnel's own, plus `connected`, `disconnected`, `address changed` with the old and new
+address, and `attempt failed` with the error and the wait before the next attempt. Sockets are
+rebound before those events are sent, so a caller that re-announces its address on them is already
+listening there. TCP and `DialContext` stay on the current tunnel (`Supervisor.Tunnel`).
 
 ## Supported in the first release
 
@@ -119,8 +119,9 @@ systems only; elsewhere it refuses every attempt with an error saying so.
 
 Hosts that share one source address can share one history through a store of their own: a database
 or a coordinating service. The contract is on `AdmissionStore`. `admissiontest.Run` checks a store
-against it with the cases the built-in stores pass. [examples/sharedstore](examples/sharedstore) is
-a small store kept by a coordinator over HTTP.
+against it with the cases the built-in stores pass. A store marks an error retrying cannot fix with
+`ErrAdmissionStoreUnusable`; the Redialer retries every other.
+[examples/sharedstore](examples/sharedstore) is a small store kept by a coordinator over HTTP.
 
 ## Security notes
 

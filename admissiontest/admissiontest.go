@@ -3,6 +3,7 @@
 package admissiontest
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -17,8 +18,9 @@ import (
 // separate processes or hosts, so a store shared that way must return a
 // separate client from each call. An in-memory store may return itself.
 //
-// The cases date their attempts by the wall clock, at most three hours
-// back, so a store that prunes against its own clock keeps them.
+// The cases date their attempts by the wall clock, at most 30 hours back
+// and under a window that covers them, so a store that prunes against its
+// own clock by each record's Window keeps them.
 //
 // The atomic case races eight reservations for one slot. A store whose
 // check and append are separate steps can still pass it when its calls
@@ -43,6 +45,12 @@ var cases = []struct {
 	{"records", records},
 	{"handles", sharedAcrossHandles},
 	{"atomic", atomicReservation},
+	{"policy", decidesWithThePolicyGiven},
+	{"context", doneContextAddsNothing},
+	{"future", futureRecordsCount},
+	{"past now", decidesAtTheNowGiven},
+	{"unknown outcome", unknownOutcomeCounts},
+	{"long window", longWindowIsKept},
 }
 
 // policy is the cases' policy unless one says otherwise.
@@ -261,4 +269,71 @@ func atomicReservation(t *testing.T, fresh func(*testing.T) func() burrow.Admiss
 			t.Fatalf("round %d: %d of 8 concurrent reservations took the one slot left", round, won)
 		}
 	}
+}
+
+func decidesWithThePolicyGiven(t *testing.T, fresh func(*testing.T) func() burrow.AdmissionStore) {
+	now := time.Now()
+	one := burrow.AdmissionPolicy{Limit: 1, Window: 6 * time.Hour}
+	for _, c := range []struct {
+		age  time.Duration
+		full bool
+	}{{5 * time.Hour, true}, {7 * time.Hour, false}} {
+		s := fresh(t)()
+		completeAs(t, s, reserve(t, s, "d", one, now.Add(-c.age)), burrow.OutcomeRefused)
+		_, err := s.Reserve(t.Context(), "d", remote, one, now)
+		if c.full && !errors.Is(err, burrow.ErrAdmissionRefused) {
+			t.Errorf("one refused attempt %v old under %+v: Reserve gave %v, want refused", c.age, one, err)
+		}
+		if !c.full && err != nil {
+			t.Errorf("one refused attempt %v old under %+v: Reserve gave %v, want it out of the window", c.age, one, err)
+		}
+	}
+}
+
+func doneContextAddsNothing(t *testing.T, fresh func(*testing.T) func() burrow.AdmissionStore) {
+	s := fresh(t)()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.Reserve(ctx, "d", remote, policy, time.Now()); err == nil {
+		t.Error("Reserve with a done context succeeded")
+	}
+	if n := len(recordsOf(t, s, "d")); n != 0 {
+		t.Errorf("%d records after a Reserve with a done context, want none", n)
+	}
+}
+
+func futureRecordsCount(t *testing.T, fresh func(*testing.T) func() burrow.AdmissionStore) {
+	s := fresh(t)()
+	now := time.Now()
+	// Another host's clock runs ten minutes ahead.
+	fill(t, s, "d", policy, now.Add(10*time.Minute), burrow.OutcomeRefused)
+	wantRefused(t, s, "d", policy, now)
+}
+
+func decidesAtTheNowGiven(t *testing.T, fresh func(*testing.T) func() burrow.AdmissionStore) {
+	s := fresh(t)()
+	// Two hours back: a store deciding by its own clock sees these
+	// records outside the one-hour window.
+	at := time.Now().Add(-2 * time.Hour)
+	fill(t, s, "d", policy, at, burrow.OutcomeRefused)
+	wantRefused(t, s, "d", policy, at)
+}
+
+func unknownOutcomeCounts(t *testing.T, fresh func(*testing.T) func() burrow.AdmissionStore) {
+	s := fresh(t)()
+	one := burrow.AdmissionPolicy{Limit: 1, Window: time.Hour}
+	now := time.Now()
+	id := reserve(t, s, "d", one, now)
+	// The store may refuse the outcome or keep it; either way the attempt
+	// must still count.
+	_ = s.Complete(t.Context(), id, burrow.AdmissionOutcome("Refused"))
+	wantRefused(t, s, "d", one, now)
+}
+
+func longWindowIsKept(t *testing.T, fresh func(*testing.T) func() burrow.AdmissionStore) {
+	s := fresh(t)()
+	long := burrow.AdmissionPolicy{Limit: 3, Window: 48 * time.Hour}
+	now := time.Now()
+	fill(t, s, "d", long, now.Add(-30*time.Hour), burrow.OutcomeRefused)
+	wantRefused(t, s, "d", long, now)
 }
