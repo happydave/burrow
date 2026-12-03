@@ -19,10 +19,23 @@ Versions before 1.0 may change the API.
   it.
 - The memory and file stores keep each record for as long as the policy window it was reserved
   under, if that is longer than a day. A window over 24 hours is honoured.
+- Names given to `DialContext` resolve through `Config.DNS` with burrow's own DNS client: A records
+  only, over UDP with TCP on truncation, never the host's resolver or hosts file.
 - The file store gives up waiting for its lock when the attempt's context ends. `Complete` waits at
   most 5 seconds; if it gives up, the record stays pending and counts as refused.
 - A history file now records each attempt's window. A v0.1.0 process sharing the file rewrites it
   without that field, and widening a window does not bring back records already pruned.
+
+### Removed
+
+- The "ping" network of `Tunnel.DialContext`. It supports tcp and udp.
+
+### Fixed
+
+- A write through a tunnel while it was being torn down could panic the process with "send on
+  closed channel". The network stack is now burrow's own layer on gVisor, where an outbound write
+  waits for the packet pump as before but can never meet a closed channel. burrow no longer depends
+  on wireguard-go.
 
 ### Added
 

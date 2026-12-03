@@ -41,9 +41,11 @@ client := &http.Client{Transport: &http.Transport{DialContext: tn.DialContext}}
 
 The full example is `ExampleLoadConfig` in [example_test.go](example_test.go). A `Config` can also
 be built directly. `Connect` returns one tunnel; the `Redialer` keeps one configuration connected
-with a backoff. `Tunnel` offers `DialContext`, `ListenTCP` and `ListenUDP` through its network stack.
-With `Config.RawPackets` it offers `ReadPacket` and `WritePacket` instead, for a caller with its own
-stack. Its `Events`, `Stats`, `Done` and `Err` report what the tunnel is doing.
+with a backoff. `Tunnel` offers `DialContext` (tcp and udp), `ListenTCP` and `ListenUDP` through its
+network stack, burrow's own layer on gVisor's userspace TCP/IP. Names resolve through `Config.DNS`
+only, never the host's resolver. With `Config.RawPackets` it offers `ReadPacket` and `WritePacket`
+instead, for a caller with its own stack. Its `Events`, `Stats`, `Done` and `Err` report what the
+tunnel is doing.
 
 A long-lived caller can let a `Supervisor` own the reconnect loop. `Supervise` starts one, and its
 `ListenUDP` returns a `net.PacketConn` that each new tunnel rebinds at the tunnel's pushed address,

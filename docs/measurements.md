@@ -68,6 +68,32 @@ From the `Connect` call to an established tunnel, over loopback, through the sta
 The link stage (dialling a UDP socket) took under 0.1 ms. Over a real path, each stage adds round
 trips: the hard reset one, TLS 1.3 about two, key exchange one, and the push one.
 
+## The stack layer, before and after (2026-12-02)
+
+For the release after v0.1.0, burrow replaced wireguard-go's netstack with its own stack layer on
+gVisor. This compares the two on one host, so the change is measured by itself.
+
+**Conditions:**
+- the same host and pinning as above;
+- 1-minute load 0.35 to 1.42;
+- the two trees' interop binaries alternated within each round, so load drift falls on both;
+- 8 rounds, so 8 runs per arm per server, each a fresh tunnel, with nothing discarded.
+
+| Server | Arm | netstack median (range), MiB/s | stack layer median (range), MiB/s |
+|---|---|---|---|
+| 2.7.0 | download | 462 (453–468) | 461 (455–467) |
+| 2.7.0 | upload | 272 (72–283) | 279 (262–284) |
+| 2.6.19 | download | 403 (399–406) | 405 (398–409) |
+| 2.6.19 | upload | 178 (99–310) | 242 (98–322) |
+
+- **Downloads** are the same within their ranges. **Uploads** keep the wide spread described above,
+  in both stacks.
+- **No drops** in any run, and client CPU per transfer is unchanged.
+- **A first version of the layer** returned each inbound packet's buffers to gVisor's pools as it
+  injected them. It measured 4% slower on 2.6.19 downloads: 390 (385–396) against 406 (400–410),
+  every run below every netstack run. The layer now leaves that last reference to the garbage
+  collector, as netstack did, and the table above is that version.
+
 ## How to repeat
 
 On a Linux host with rootless podman, with the interop test binary built as `CLAUDE.md` says:

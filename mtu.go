@@ -14,9 +14,9 @@ const (
 const DefaultMSSFix = 1492
 
 // linkMTU is the userspace stack's MTU: the tunnel MTU (1500 when none),
-// lowered so an encapsulated packet fits mssfix. wireguard-go's netstack
-// cannot set a TCP MSS, so the MTU carries the bound, and the MSS
-// follows from it. With payload set, mssfix bounds the UDP payload rather
+// lowered so an encapsulated packet fits mssfix. The stack sets no TCP
+// MSS of its own, so the MTU carries the bound, and the MSS follows from
+// it. With payload set, mssfix bounds the UDP payload rather
 // than the outer packet (spec notes 18.2). mssfix 0 disables the bound.
 func linkMTU(tunMTU, mssfix int, payload, ipv6Outer bool) int {
 	if tunMTU == 0 {

@@ -182,13 +182,13 @@ func TestModuleGraphWithinPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	reports := Classify(mods)
-	// An empty list would pass vacuously; burrow depends on wireguard-go.
-	sawWireguard := false
+	// An empty list would pass vacuously; burrow depends on gVisor.
+	sawGvisor := false
 	for _, r := range reports {
-		sawWireguard = sawWireguard || r.Module.Path == "golang.zx2c4.com/wireguard"
+		sawGvisor = sawGvisor || r.Module.Path == "gvisor.dev/gvisor"
 	}
-	if !sawWireguard {
-		t.Fatalf("module list lacks golang.zx2c4.com/wireguard (%d modules): run go mod download", len(reports))
+	if !sawGvisor {
+		t.Fatalf("module list lacks gvisor.dev/gvisor (%d modules): run go mod download", len(reports))
 	}
 	for _, r := range Violations(reports) {
 		t.Errorf("%s %s: %s", r.Module.Path, r.Module.Version, r.Reason())

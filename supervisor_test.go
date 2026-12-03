@@ -638,6 +638,41 @@ func TestSupervisorWritesAcrossStackCloses(t *testing.T) {
 	}
 }
 
+// TestSupervisorManyWritersAcrossRestarts is the heavier shape of the
+// writes-across-stack-closes test: 16 writers through 10 restarts.
+func TestSupervisorManyWritersAcrossRestarts(t *testing.T) {
+	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
+	s, _ := startSupervisor(t, srv, 20*time.Millisecond, nil)
+	pc := listen(t, s, 5000)
+	awaitEvent(t, s, EventConnected)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var odd atomic.Int64
+	for range 16 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := pc.WriteTo([]byte("w"), udpServer); err != nil && !errors.Is(err, ErrNoTunnel) {
+					odd.Add(1)
+				}
+			}
+		})
+	}
+	for range 10 {
+		restart(t, s, srv)
+		awaitEvent(t, s, EventConnected)
+	}
+	close(stop)
+	wg.Wait()
+	if n := odd.Load(); n > 0 {
+		t.Fatalf("%d writes failed other than with ErrNoTunnel", n)
+	}
+}
+
 func TestSupervisorZeroLengthRead(t *testing.T) {
 	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
 	s, _ := startSupervisor(t, srv, 20*time.Millisecond, nil)

@@ -344,14 +344,15 @@ func (t *Tunnel) usable() error {
 	return nil
 }
 
-// DialContext connects to address through the tunnel. network is tcp, udp
-// or ping, each optionally suffixed 4 or 6; names resolve through
-// Config.DNS. It fits http.Transport.DialContext.
+// DialContext connects to address through the tunnel. network is tcp or
+// udp, optionally suffixed 4 or 6; the tunnel is IPv4, so a 6 network
+// finds no address. Names resolve through Config.DNS only. It fits
+// http.Transport.DialContext.
 func (t *Tunnel) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	if err := t.usable(); err != nil {
 		return nil, err
 	}
-	return t.stack.net.DialContext(ctx, network, address)
+	return t.stack.dialContext(ctx, network, address)
 }
 
 // ListenTCP listens for TCP connections on the tunnel side.
@@ -359,7 +360,7 @@ func (t *Tunnel) ListenTCP(addr netip.AddrPort) (net.Listener, error) {
 	if err := t.usable(); err != nil {
 		return nil, err
 	}
-	return t.stack.net.ListenTCPAddrPort(addr)
+	return t.stack.listenTCP(addr)
 }
 
 // ListenUDP opens a UDP socket on the tunnel side.
@@ -367,7 +368,7 @@ func (t *Tunnel) ListenUDP(addr netip.AddrPort) (net.PacketConn, error) {
 	if err := t.usable(); err != nil {
 		return nil, err
 	}
-	return t.stack.net.ListenUDPAddrPort(addr)
+	return t.stack.listenUDP(addr)
 }
 
 // ReadPacket returns the next IP packet from the server. Raw mode only.
