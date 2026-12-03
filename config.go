@@ -54,7 +54,8 @@ type Config struct {
 	AdmissionStore  AdmissionStore
 	AdmissionPolicy *AdmissionPolicy
 	AdmissionDomain string
-	// DNS servers answer name lookups made through the tunnel.
+	// DNS servers answer name lookups made through the tunnel: IPv4
+	// addresses, asked in order, twice over, for A records only.
 	DNS []netip.Addr
 	// TunMTU is the tunnel MTU when the server pushes none; zero means
 	// 1500.
@@ -182,6 +183,11 @@ func NewFileStore(path string) AdmissionStore { return &admission.File{Path: pat
 var processStore AdmissionStore = &admission.Memory{}
 
 func (c Config) validate() error {
+	for _, d := range c.DNS {
+		if !d.Is4() {
+			return fmt.Errorf("burrow: DNS server %v is not an IPv4 address; the tunnel is IPv4", d)
+		}
+	}
 	switch {
 	case len(c.Remotes) == 0:
 		return errors.New("burrow: Config.Remotes is empty")

@@ -81,7 +81,14 @@ func TestStackWaitsForTheLink(t *testing.T) {
 // TestStackCloseUnderWriters closes a stack while UDP and TCP writers are
 // sending; none may panic, and each must return soon after.
 func TestStackCloseUnderWriters(t *testing.T) {
-	for round := range 200 {
+	// 200 rounds caught netstack's panic in 15 of 15 runs on 2 CPUs, 50
+	// rounds in 5 of 10. The race detector's runs, which look for data
+	// races rather than this, take the shorter count.
+	rounds := 200
+	if raceEnabled {
+		rounds = 50
+	}
+	for round := range rounds {
 		ta, tb := tunnelPair(t, 1400)
 		ln, err := tb.ListenTCP(netip.AddrPortFrom(addrB, 8080))
 		if err != nil {
@@ -174,5 +181,74 @@ func TestStackRefusesPacketsThatAreNotIPv4(t *testing.T) {
 	}
 	if st.received.Load() != 0 {
 		t.Fatalf("%d packets injected, want none", st.received.Load())
+	}
+}
+
+// TestStackCloseUnderDials starts a dial that would hang, a TCP listen and
+// a UDP listen at moments around close; close and every call must return
+// promptly.
+func TestStackCloseUnderDials(t *testing.T) {
+	for round := range 100 {
+		ta, tb := tunnelPair(t, 1400)
+		var wg sync.WaitGroup
+		late := make(chan string, 3)
+		call := func(name string, delay time.Duration, f func() error) {
+			wg.Go(func() {
+				time.Sleep(delay)
+				start := time.Now()
+				_ = f()
+				if time.Since(start) > 2*time.Second {
+					late <- name
+				}
+			})
+		}
+		offset := func(k int) time.Duration { return time.Duration((round*7+k*3)%6) * time.Millisecond }
+		// 10.88.0.99 answers nothing, so only close can end this dial.
+		call("dial", offset(0), func() error {
+			c, err := ta.DialContext(context.Background(), "tcp", "10.88.0.99:80")
+			if err == nil {
+				c.Close()
+			}
+			return err
+		})
+		// The listener stays open until Close has returned, as a caller's
+		// would, so one made during teardown would hold Close.
+		closed := make(chan struct{})
+		call("listen tcp", offset(1), func() error {
+			ln, err := ta.ListenTCP(netip.AddrPortFrom(addrA, 7000))
+			if err == nil {
+				go func() { <-closed; ln.Close() }()
+			}
+			return err
+		})
+		call("listen udp", offset(2), func() error {
+			pc, err := ta.ListenUDP(netip.AddrPortFrom(addrA, 7001))
+			if err == nil {
+				pc.Close()
+			}
+			return err
+		})
+		time.Sleep(3 * time.Millisecond)
+		returned := make(chan struct{})
+		go func() { ta.Close(); close(returned) }()
+		select {
+		case <-returned:
+			close(closed)
+		case <-time.After(2 * time.Second):
+			close(closed)
+			t.Fatalf("round %d: Close did not return within 2 s of a dial or listen racing it", round)
+		}
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("round %d: a dial or listen still running 3 s after Close", round)
+		}
+		close(late)
+		for name := range late {
+			t.Fatalf("round %d: %s took over 2 s", round, name)
+		}
+		closeWithin(t, tb)
 	}
 }

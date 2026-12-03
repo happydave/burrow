@@ -9,15 +9,15 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"strings"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
-	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
-	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 )
 
-// dnsAttempt bounds one query to one server.
-const dnsAttempt = 5 * time.Second
+// dnsAttempt bounds one query to one server. Tests shorten it.
+var dnsAttempt = 5 * time.Second
 
 var errNXDomain = errors.New("no such host")
 
@@ -30,7 +30,7 @@ func (s *stack) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
 		return []netip.Addr{ip.Unmap()}, nil
 	}
 	notFound := &net.DNSError{Err: errNXDomain.Error(), Name: host, IsNotFound: true}
-	if !isDomainName(host) {
+	if !isDomainName(host) || numericTLD(host) {
 		return nil, notFound
 	}
 	if len(s.dns) == 0 {
@@ -44,22 +44,30 @@ func (s *stack) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
 	if err != nil {
 		return nil, notFound
 	}
+	// Two passes over the servers, so one lost datagram does not fail the
+	// lookup.
 	var last error
-	for _, srv := range s.dns {
-		ips, err := s.query(ctx, srv, name)
-		switch {
-		case errors.Is(err, errNXDomain):
-			return nil, notFound
-		case err == nil && len(ips) == 0:
-			return nil, notFound
-		case err == nil:
-			return ips, nil
-		case ctx.Err() != nil:
-			return nil, &net.DNSError{Err: ctx.Err().Error(), Name: host, IsTimeout: true}
+	for range 2 {
+		for _, srv := range s.dns {
+			ips, err := s.query(ctx, srv, name)
+			switch {
+			case errors.Is(err, errNXDomain):
+				return nil, notFound
+			case err == nil && len(ips) == 0:
+				return nil, notFound
+			case err == nil:
+				return ips, nil
+			case ctx.Err() != nil:
+				return nil, &net.DNSError{Err: ctx.Err().Error(), Name: host, IsTimeout: true}
+			}
+			last = err
 		}
-		last = err
 	}
-	return nil, &net.DNSError{Err: last.Error(), Name: host, IsTemporary: true}
+	timeout := errors.Is(last, context.DeadlineExceeded) || errors.Is(last, os.ErrDeadlineExceeded)
+	if ne, ok := errors.AsType[net.Error](last); ok && ne.Timeout() {
+		timeout = true
+	}
+	return nil, &net.DNSError{Err: last.Error(), Name: host, IsTimeout: timeout, IsTemporary: true}
 }
 
 // query asks server for name's A records over UDP, and again over TCP when
@@ -84,7 +92,7 @@ func (s *stack) query(ctx context.Context, server netip.Addr, name dnsmessage.Na
 
 func (s *stack) queryUDP(ctx context.Context, server netip.Addr, id uint16, q dnsmessage.Question, req []byte) ([]netip.Addr, bool, error) {
 	ra := fullAddr(netip.AddrPortFrom(server, 53))
-	c, err := gonet.DialUDP(s.s, nil, &ra, ipv4.ProtocolNumber)
+	c, err := s.udp(nil, &ra)
 	if err != nil {
 		return nil, false, err
 	}
@@ -106,17 +114,21 @@ func (s *stack) queryUDP(ctx context.Context, server netip.Addr, id uint16, q dn
 			}
 			return nil, false, err
 		}
-		// A reply that fills the buffer may have been cut short.
 		ips, truncated, err := parseReply(buf[:n], id, q)
-		if errors.Is(err, errForeignReply) {
+		switch {
+		case errors.Is(err, errForeignReply):
 			continue
+		case err != nil && n == len(buf):
+			// A reply that fills the buffer and does not parse was cut
+			// short: ask again over TCP.
+			return nil, true, nil
 		}
-		return ips, truncated || n == len(buf), err
+		return ips, truncated, err
 	}
 }
 
 func (s *stack) queryTCP(ctx context.Context, server netip.Addr, id uint16, q dnsmessage.Question, req []byte) ([]netip.Addr, error) {
-	c, err := gonet.DialContextTCP(ctx, s.s, fullAddr(netip.AddrPortFrom(server, 53)), ipv4.ProtocolNumber)
+	c, err := s.dialTCP(ctx, fullAddr(netip.AddrPortFrom(server, 53)))
 	if err != nil {
 		return nil, err
 	}
@@ -138,9 +150,12 @@ func (s *stack) queryTCP(ctx context.Context, server netip.Addr, id uint16, q dn
 	if _, err := io.ReadFull(c, body); err != nil {
 		return nil, err
 	}
-	ips, _, err := parseReply(body, id, q)
-	if errors.Is(err, errForeignReply) {
+	ips, truncated, err := parseReply(body, id, q)
+	switch {
+	case errors.Is(err, errForeignReply):
 		return nil, errors.New("the DNS server answered a different query")
+	case err == nil && truncated:
+		return nil, errors.New("the DNS server truncated its reply over TCP")
 	}
 	return ips, err
 }
@@ -173,27 +188,79 @@ func parseReply(b []byte, id uint16, q dnsmessage.Question) ([]netip.Addr, bool,
 	if h.Truncated {
 		return nil, true, nil
 	}
-	var ips []netip.Addr
+	// An A record counts only for the queried name, or a name the answer
+	// reaches from it through CNAME records.
+	type rec struct {
+		owner, target string
+		a             netip.Addr
+	}
+	var recs []rec
 	for {
 		ah, err := p.AnswerHeader()
 		if errors.Is(err, dnsmessage.ErrSectionDone) {
-			return ips, false, nil
+			break
 		}
 		if err != nil {
 			return nil, false, err
 		}
-		if ah.Type != dnsmessage.TypeA || ah.Class != dnsmessage.ClassINET {
+		owner := lower(ah.Name.String())
+		switch {
+		case ah.Class == dnsmessage.ClassINET && ah.Type == dnsmessage.TypeA:
+			a, err := p.AResource()
+			if err != nil {
+				return nil, false, err
+			}
+			recs = append(recs, rec{owner: owner, a: netip.AddrFrom4(a.A)})
+		case ah.Class == dnsmessage.ClassINET && ah.Type == dnsmessage.TypeCNAME:
+			c, err := p.CNAMEResource()
+			if err != nil {
+				return nil, false, err
+			}
+			recs = append(recs, rec{owner: owner, target: lower(c.CNAME.String())})
+		default:
 			if err := p.SkipAnswer(); err != nil {
 				return nil, false, err
 			}
-			continue
 		}
-		a, err := p.AResource()
-		if err != nil {
-			return nil, false, err
-		}
-		ips = append(ips, netip.AddrFrom4(a.A))
 	}
+	names := map[string]bool{lower(q.Name.String()): true}
+	for range len(recs) {
+		for _, r := range recs {
+			if r.target != "" && names[r.owner] {
+				names[r.target] = true
+			}
+		}
+	}
+	var ips []netip.Addr
+	for _, r := range recs {
+		if r.a.IsValid() && names[r.owner] {
+			ips = append(ips, r.a)
+		}
+	}
+	return ips, false, nil
+}
+
+func lower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
+// numericTLD reports whether a name's last label is all digits, as in a
+// mistyped address such as 10.0.0.256: no such name exists.
+func numericTLD(s string) bool {
+	s = strings.TrimSuffix(s, ".")
+	last := s[strings.LastIndexByte(s, '.')+1:]
+	for i := range len(last) {
+		if last[i] < '0' || last[i] > '9' {
+			return false
+		}
+	}
+	return last != ""
 }
 
 func equalFold(a, b string) bool {

@@ -7,7 +7,8 @@ No target is set; these are reference figures.
 
 - **Date and code:** 2026-11-24, on the code as it stood that day, before v0.1.0. Since then the session's
   packet handling has gained drop-event rate limiting, monotonic keepalive times and more counters.
-  The cipher, framing and network stack are unchanged. These figures have not been re-measured for
+  The cipher and framing are unchanged; the network stack was replaced after v0.1.0 (the section
+  below compares the two). These figures have not been re-measured for
   v0.1.0.
 - **Host:** a test machine, an AMD Ryzen 9 9950X3D (16 cores, 32 threads), Linux 7.0.0, Go 1.27.1. The tests
   were pinned to cores 0–7 with `GOMAXPROCS=8`, with nothing else scheduled on them. The 1-minute load average
@@ -79,16 +80,17 @@ gVisor. This compares the two on one host, so the change is measured by itself.
 - the two trees' interop binaries alternated within each round, so load drift falls on both;
 - 8 rounds, so 8 runs per arm per server, each a fresh tunnel, with nothing discarded.
 
-| Server | Arm | netstack median (range), MiB/s | stack layer median (range), MiB/s |
-|---|---|---|---|
-| 2.7.0 | download | 462 (453–468) | 461 (455–467) |
-| 2.7.0 | upload | 272 (72–283) | 279 (262–284) |
-| 2.6.19 | download | 403 (399–406) | 405 (398–409) |
-| 2.6.19 | upload | 178 (99–310) | 242 (98–322) |
+| Server | Arm | netstack median (range), MiB/s | stack layer median (range), MiB/s | Client CPU s per transfer, medians |
+|---|---|---|---|---|
+| 2.7.0 | download | 462 (453–468) | 461 (455–467) | 0.265, 0.264 |
+| 2.7.0 | upload | 272 (72–283) | 279 (262–284) | 0.366, 0.339 |
+| 2.6.19 | download | 403 (399–406) | 405 (398–409) | 0.283, 0.285 |
+| 2.6.19 | upload | 178 (99–310) | 242 (98–322) | 0.508, 0.394 |
 
-- **Downloads** are the same within their ranges. **Uploads** keep the wide spread described above,
+- **Downloads** are the same within their ranges. **Uploads** overlap heavily: the medians differ,
+  but so do runs of one stack by more than that, and they keep the wide spread described above,
   in both stacks.
-- **No drops** in any run, and client CPU per transfer is unchanged.
+- **No drops** in any run. Client CPU per transfer is in the table, netstack first.
 - **A first version of the layer** returned each inbound packet's buffers to gVisor's pools as it
   injected them. It measured 4% slower on 2.6.19 downloads: 390 (385–396) against 406 (400–410),
   every run below every netstack run. The layer now leaves that last reference to the garbage
@@ -105,3 +107,7 @@ BURROW_INTEROP_MEASURE=1 interop/run.sh 26.04 plain tmp/interop.test -test.run '
 
 Each run logs one `measure` line per transfer, and `run.sh` logs the server's CPU ticks before and
 after the client run.
+
+To compare two trees, build each tree's interop test binary and run them in turn, one throughput run
+each, per server, per round, swapping which goes first each round. Use `BURROW_INTEROP_RUNS=1`,
+`-test.run '^TestMeasureThroughput$'`, and a fresh pod for each run.

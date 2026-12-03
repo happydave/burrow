@@ -20,7 +20,9 @@ Versions before 1.0 may change the API.
 - The memory and file stores keep each record for as long as the policy window it was reserved
   under, if that is longer than a day. A window over 24 hours is honoured.
 - Names given to `DialContext` resolve through `Config.DNS` with burrow's own DNS client: A records
-  only, over UDP with TCP on truncation, never the host's resolver or hosts file.
+  only, over UDP with TCP on truncation, each server asked in turn, twice over, never the host's
+  resolver or hosts file. `Config.DNS` must hold IPv4 addresses.
+- An IPv6 packet arriving from the server is counted in `StackInjectErrors`; the tunnel is IPv4.
 - The file store gives up waiting for its lock when the attempt's context ends. `Complete` waits at
   most 5 seconds; if it gives up, the record stays pending and counts as refused.
 - A history file now records each attempt's window. A v0.1.0 process sharing the file rewrites it

@@ -7,12 +7,14 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
 
+	"github.com/happydave/burrow/internal/fakeserver"
 	"github.com/happydave/burrow/internal/session"
 )
 
@@ -34,7 +36,17 @@ func dnsPair(t *testing.T, dns []netip.Addr) (*Tunnel, *Tunnel) {
 // responder answers A queries on B's port 53, over UDP and TCP:
 // svc.test and big.test are addrB, gone.test does not exist, big.test is
 // truncated over UDP, and wrongid.test is answered with the wrong ID.
-type responder struct{ udpQueries, tcpQueries atomic.Int64 }
+type responder struct {
+	udpQueries, tcpQueries atomic.Int64
+	flakyDropped           atomic.Bool
+}
+
+func aRecord(name dnsmessage.Name, a netip.Addr) dnsmessage.Resource {
+	return dnsmessage.Resource{
+		Header: dnsmessage.ResourceHeader{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+		Body:   &dnsmessage.AResource{A: a.As4()},
+	}
+}
 
 func (r *responder) answer(req []byte, overUDP bool) []byte {
 	var p dnsmessage.Parser
@@ -48,6 +60,26 @@ func (r *responder) answer(req []byte, overUDP bool) []byte {
 	}
 	resp := dnsmessage.Message{Header: dnsmessage.Header{ID: h.ID, Response: true, RecursionAvailable: true}, Questions: []dnsmessage.Question{q}}
 	switch q.Name.String() {
+	case "flaky.test.":
+		if overUDP && !r.flakyDropped.Swap(true) {
+			return nil // the first query is lost
+		}
+		resp.Answers = []dnsmessage.Resource{aRecord(q.Name, addrB)}
+	case "otherq.test.":
+		// The right ID, an answer, but for another question.
+		other := dnsmessage.MustNewName("svc.test.")
+		resp.Questions = []dnsmessage.Question{{Name: other, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}}
+		resp.Answers = []dnsmessage.Resource{aRecord(other, addrB)}
+	case "owner.test.":
+		resp.Answers = []dnsmessage.Resource{aRecord(dnsmessage.MustNewName("elsewhere.test."), addrB)}
+	case "alias.test.":
+		target := dnsmessage.MustNewName("svc.test.")
+		resp.Answers = []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: 60},
+			Body:   &dnsmessage.CNAMEResource{CNAME: target},
+		}, aRecord(target, addrB)}
+	case "two.test.":
+		resp.Answers = []dnsmessage.Resource{aRecord(q.Name, netip.MustParseAddr("10.88.0.99")), aRecord(q.Name, addrB)}
 	case "svc.test.", "big.test.", "wrongid.test.":
 		if q.Name.String() == "big.test." && overUDP {
 			resp.Truncated = true
@@ -159,13 +191,28 @@ func TestDNSRefusals(t *testing.T) {
 		t.Fatalf("a truncated reply: %v, %v after %d TCP queries; want %v over TCP", ips, err, r.tcpQueries.Load(), addrB)
 	}
 
-	short, cancelShort := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer cancelShort()
-	if ips, err := ta.stack.lookup(short, "wrongid.test"); err == nil {
-		t.Fatalf("a reply with the wrong ID was accepted: %v", ips)
+	for _, name := range []string{"wrongid.test", "otherq.test"} {
+		before := r.udpQueries.Load()
+		short, cancelShort := context.WithTimeout(ctx, 500*time.Millisecond)
+		ips, err := ta.stack.lookup(short, name)
+		cancelShort()
+		if !errors.As(err, &de) || !de.IsTimeout || r.udpQueries.Load() == before {
+			t.Fatalf("%s: %v, %v after %d queries; want the reply ignored, a timeout", name, ips, err, r.udpQueries.Load()-before)
+		}
 	}
 
+	if ips, err := ta.stack.lookup(ctx, "owner.test"); !errors.As(err, &de) || !de.IsNotFound {
+		t.Fatalf("an A record under another owner: %v, %v; want it ignored", ips, err)
+	}
+	if ips, err := ta.stack.lookup(ctx, "alias.test"); err != nil || len(ips) != 1 || ips[0] != addrB {
+		t.Fatalf("a CNAME to an A record: %v, %v; want %v", ips, err, addrB)
+	}
 	before := r.udpQueries.Load()
+	if _, err := ta.stack.lookup(ctx, "10.0.0.256"); !errors.As(err, &de) || !de.IsNotFound || r.udpQueries.Load() != before {
+		t.Fatalf("10.0.0.256: %v, want not found with no query", err)
+	}
+
+	before = r.udpQueries.Load()
 	if _, err := ta.stack.lookup(ctx, "not a name!"); !errors.As(err, &de) || !de.IsNotFound || r.udpQueries.Load() != before {
 		t.Fatalf("an invalid name: %v after %d queries, want not found without asking", err, r.udpQueries.Load()-before)
 	}
@@ -206,10 +253,72 @@ func TestDNSNoServers(t *testing.T) {
 func TestIsDomainName(t *testing.T) {
 	for s, want := range map[string]bool{
 		"svc.test": true, "svc.test.": true, "a-b.c_d.e": true, "": false, ".": false, "a..b": false,
-		"-a.b": false, "a-.b": false, "a b": false, string(make([]byte, 64)) + ".b": false,
+		"-a.b": false, "a-.b": false, "a b": false, strings.Repeat("a", 64) + ".b": false,
+		strings.Repeat("a", 63) + ".b": true,
 	} {
 		if got := isDomainName(s); got != want {
 			t.Errorf("isDomainName(%q) = %v, want %v", s, got, want)
 		}
+	}
+}
+
+func TestDNSSurvivesALostQuery(t *testing.T) {
+	ta, tb := dnsPair(t, []netip.Addr{addrB})
+	var r responder
+	r.serve(t, tb)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if ips, err := ta.stack.lookup(ctx, "flaky.test"); err != nil || len(ips) != 1 {
+		t.Fatalf("a lookup whose first query was lost: %v, %v; want the second pass to answer", ips, err)
+	}
+}
+
+func TestDialSplitsTheDeadline(t *testing.T) {
+	ta, tb := dnsPair(t, []netip.Addr{addrB})
+	var r responder
+	r.serve(t, tb)
+	ln, err := tb.ListenTCP(netip.AddrPortFrom(addrB, 8080))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			c.Close()
+		}
+	}()
+	// The first address answers nothing; with the whole 6 s, the second
+	// is never tried.
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	c, err := ta.DialContext(ctx, "tcp", "two.test:8080")
+	if err != nil {
+		t.Fatalf("a name whose first address does not answer: %v, want the second to connect", err)
+	}
+	c.Close()
+}
+
+func TestConfigRefusesAnIPv6DNSServer(t *testing.T) {
+	srv := fakeserver.StartSilent(t)
+	cfg := walkConfig(srv, srv.Addr())
+	cfg.DNS = []netip.Addr{netip.MustParseAddr("2001:db8::53")}
+	if err := cfg.validate(); err == nil {
+		t.Fatal("a Config with an IPv6 DNS server validated")
+	}
+}
+
+func TestDNSTimeoutIsATimeout(t *testing.T) {
+	saved := dnsAttempt
+	dnsAttempt = 200 * time.Millisecond
+	t.Cleanup(func() { dnsAttempt = saved })
+	ta, tb := dnsPair(t, []netip.Addr{addrB})
+	var r responder
+	r.serve(t, tb)
+	// No deadline of the lookup's own: every attempt times out, and the
+	// error must say so.
+	_, err := ta.stack.lookup(context.Background(), "wrongid.test")
+	var de *net.DNSError
+	if !errors.As(err, &de) || !de.IsTimeout || r.udpQueries.Load() < 2 {
+		t.Fatalf("every attempt timed out: %v after %d queries, want a timeout error after both passes", err, r.udpQueries.Load())
 	}
 }
