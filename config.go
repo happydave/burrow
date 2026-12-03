@@ -16,7 +16,7 @@ import (
 )
 
 // Version is burrow's version, sent to servers as IV_VER=burrow-<Version>.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 // Config is everything a connection needs.
 type Config struct {

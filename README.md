@@ -5,7 +5,7 @@ using it connects to an OpenVPN server from an ordinary user process and gets a 
 through the tunnel: no root, no TUN device, no changes to the host's routing or DNS. Traffic runs
 through a userspace TCP/IP stack inside the process.
 
-**Status: v0.1.0, the first release.** It supports one server profile, described below. Versions
+**Status: v0.2.0.** It supports one server profile, described below. Versions
 before 1.0 may change the API; [CHANGELOG.md](CHANGELOG.md) lists what each release changes and its
 known limits.
 
@@ -56,7 +56,7 @@ address, and `attempt failed` with the error and the wait before the next attemp
 rebound before those events are sent, so a caller that re-announces its address on them is already
 listening there. TCP and `DialContext` stay on the current tunnel (`Supervisor.Tunnel`).
 
-## Supported in the first release
+## Supported
 
 - **Transport:** UDP, to an ordered list of remotes. burrow moves to the next remote only while no
   server has answered, and tries each address of a host name in turn.
@@ -85,7 +85,7 @@ listening there. TCP and `DialContext` stay on the current tunnel (`Supervisor.T
   semantics), so TCP segments fit. A UDP or ICMP packet at the full tunnel MTU can still exceed a
   1500-byte path by the encapsulation, as with OpenVPN's own clients.
 
-## Not in the first release
+## Not supported
 
 - TCP transport;
 - `tls-auth`, `tls-crypt`, `tls-crypt-v2` and dynamic tls-crypt;

@@ -2,7 +2,12 @@
 
 Versions before 1.0 may change the API.
 
-## Unreleased
+## v0.2.0 (2026-12-02)
+
+A store shared by several hosts can now keep the admission guard's history. A `Supervisor` keeps
+UDP sockets working across reconnects. `ParseConfig` reads a configuration whose key files live
+elsewhere. The network stack is burrow's own layer on gVisor, which fixes a crash during teardown,
+and burrow no longer depends on wireguard-go.
 
 ### Changed (breaking)
 
@@ -10,6 +15,10 @@ Versions before 1.0 may change the API.
   context, so a store that waits on a network ends with the attempt. `Complete` gets a context that
   outlives the attempt, with its own bound, so the outcome is recorded. `AdmissionStore` is now an
   interface declared in `burrow`, and its documentation states the contract a store keeps.
+- `Config.DNS` must hold IPv4 addresses; the tunnel is IPv4.
+
+### Changed
+
 - A `Reserve` that fails because the attempt's context has ended is reported as kind `canceled`, not
   `admission refused`.
 - The admission guard counts a record whose outcome it does not know as refused. Before, such a
@@ -21,7 +30,7 @@ Versions before 1.0 may change the API.
   under, if that is longer than a day. A window over 24 hours is honoured.
 - Names given to `DialContext` resolve through `Config.DNS` with burrow's own DNS client: A records
   only, over UDP with TCP on truncation, each server asked in turn, twice over, never the host's
-  resolver or hosts file. `Config.DNS` must hold IPv4 addresses.
+  resolver or hosts file.
 - An IPv6 packet arriving from the server is counted in `StackInjectErrors`; the tunnel is IPv4.
 - The file store gives up waiting for its lock when the attempt's context ends. `Complete` waits at
   most 5 seconds; if it gives up, the record stays pending and counts as refused.
