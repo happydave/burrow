@@ -111,8 +111,10 @@ type Dialer interface {
 // records in any order; a domain with none returns none and no error.
 //
 // A store may drop a record once it is older than both a day and the
-// record's Window. A history shared across hosts relies on their clocks
-// agreeing to within a small part of the window.
+// record's Window, so a long window holds every record that long: more
+// records kept, and for the file store, more rewritten on each attempt.
+// A history shared across hosts relies on their clocks agreeing to within
+// a small part of the window.
 //
 // The Redialer waits and tries again after a refusal or a store error. It
 // gives up only on an error wrapping ErrAdmissionStoreUnusable, which a

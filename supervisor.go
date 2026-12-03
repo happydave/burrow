@@ -31,7 +31,7 @@ type Supervisor struct {
 	events chan Event
 	// beforeRebind, set only by tests, runs when a tunnel is up and before
 	// its sockets are bound.
-	beforeRebind func()
+	beforeRebind func(*Tunnel)
 
 	evMu sync.Mutex
 	lost int
@@ -53,7 +53,7 @@ func Supervise(ctx context.Context, cfg Config) (*Supervisor, error) {
 	return supervise(ctx, cfg, nil)
 }
 
-func supervise(ctx context.Context, cfg Config, beforeRebind func()) (*Supervisor, error) {
+func supervise(ctx context.Context, cfg Config, beforeRebind func(*Tunnel)) (*Supervisor, error) {
 	if cfg.RawPackets {
 		return nil, errors.New("burrow: a Supervisor's sockets need the network stack; RawPackets is set")
 	}
@@ -80,7 +80,7 @@ func (s *Supervisor) run(parent, ctx context.Context) {
 			break
 		}
 		if s.beforeRebind != nil {
-			s.beforeRebind()
+			s.beforeRebind(tn)
 		}
 		s.up(tn)
 		ended := false
@@ -95,7 +95,13 @@ func (s *Supervisor) run(parent, ctx context.Context) {
 				ended = true
 			}
 		}
-		s.down(tn)
+		var wait time.Duration
+		if ctx.Err() == nil {
+			if _, w, stop := r.after(tn); !stop {
+				wait = w
+			}
+		}
+		s.down(tn, wait)
 		if ctx.Err() != nil {
 			break
 		}
@@ -144,8 +150,8 @@ func (s *Supervisor) up(tn *Tunnel) {
 }
 
 // down unbinds the sockets from an ended tunnel and sends its remaining
-// events, then disconnected.
-func (s *Supervisor) down(tn *Tunnel) {
+// events, then disconnected with the wait before the next attempt.
+func (s *Supervisor) down(tn *Tunnel, wait time.Duration) {
 	s.mu.Lock()
 	s.tunnel = nil
 	for d := range s.sockets {
@@ -157,7 +163,7 @@ func (s *Supervisor) down(tn *Tunnel) {
 	if err != nil {
 		reason = err.Error()
 	}
-	s.forward(Event{Kind: EventDisconnected, Time: time.Now(), Reason: reason, Err: err})
+	s.forward(Event{Kind: EventDisconnected, Time: time.Now(), Reason: reason, Err: err, Wait: wait})
 }
 
 func (s *Supervisor) drain(tn *Tunnel) {
@@ -186,7 +192,7 @@ func (s *Supervisor) forward(e Event) {
 }
 
 // Events returns the Supervisor's events: every tunnel's own, and
-// connected, disconnected and address changed. The channel holds
+// connected, disconnected, address changed and attempt failed. The channel holds
 // EventQueue events and drops when full, as Tunnel.Events does. It is
 // never closed: watch Done for the end.
 func (s *Supervisor) Events() <-chan Event { return s.events }
@@ -234,7 +240,10 @@ func (s *Supervisor) LocalAddr() netip.Addr {
 // ListenUDP opens a UDP socket on port that each tunnel binds at its
 // pushed address. Port 0 takes a port at the first bind and keeps it.
 // Reads wait between tunnels; a datagram that reached a tunnel's socket
-// but was not read before that tunnel ended is lost.
+// but was not read before that tunnel ended is lost. A read can still end
+// early on a live tunnel with the socket's own error: a zero-length buffer,
+// or a bind refused because the caller's own socket on the tunnel holds
+// the port.
 func (s *Supervisor) ListenUDP(port uint16) (net.PacketConn, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -478,8 +487,13 @@ func (d *durableUDP) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func (d *durableUDP) WriteTo(b []byte, addr net.Addr) (int, error) {
-	if ua, ok := addr.(*net.UDPAddr); !ok || ua == nil {
+	switch ua, ok := addr.(*net.UDPAddr); {
+	case !ok:
 		return 0, d.opErr("write", fmt.Errorf("burrow: %T is not a *net.UDPAddr", addr))
+	case ua == nil:
+		return 0, d.opErr("write", errors.New("burrow: a nil *net.UDPAddr"))
+	case len(ua.IP) != net.IPv4len && len(ua.IP) != net.IPv6len:
+		return 0, d.opErr("write", fmt.Errorf("burrow: %v is not an IPv4 or IPv6 address", ua.IP))
 	}
 	cur, tending, _, gen, err := d.state("write")
 	if err != nil {

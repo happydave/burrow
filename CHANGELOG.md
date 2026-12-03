@@ -19,7 +19,10 @@ Versions before 1.0 may change the API.
   it.
 - The memory and file stores keep each record for as long as the policy window it was reserved
   under, if that is longer than a day. A window over 24 hours is honoured.
-- The file store gives up waiting for its lock when the attempt's context ends.
+- The file store gives up waiting for its lock when the attempt's context ends. `Complete` waits at
+  most 5 seconds; if it gives up, the record stays pending and counts as refused.
+- A history file now records each attempt's window. A v0.1.0 process sharing the file rewrites it
+  without that field, and widening a window does not bring back records already pruned.
 
 ### Added
 

@@ -111,7 +111,9 @@ func ExampleSupervise() {
 	for {
 		n, from, err := pc.ReadFrom(buf)
 		if err != nil {
-			log.Fatal(err) // closed, or the supervisor ended: s.Err() says why
+			// The supervisor ended (s.Err() says why), or the socket's own
+			// error on a live tunnel, such as a port another socket holds.
+			log.Fatal(err)
 		}
 		_, _ = pc.WriteTo(buf[:n], from)
 	}

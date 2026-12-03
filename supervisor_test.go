@@ -27,7 +27,7 @@ func pushWith(local string) string {
 	return strings.Replace(fakeserver.Push, "ifconfig 10.88.0.4 ", "ifconfig "+local+" ", 1)
 }
 
-func startSupervisor(t *testing.T, srv *fakeserver.Server, retry time.Duration, hook func()) (*Supervisor, Config) {
+func startSupervisor(t *testing.T, srv *fakeserver.Server, retry time.Duration, hook func(*Tunnel)) (*Supervisor, Config) {
 	t.Helper()
 	cfg := walkConfig(srv, srv.Addr())
 	cfg.PushTimeout = 5 * time.Second
@@ -149,7 +149,7 @@ func TestSupervisorAddressChange(t *testing.T) {
 	var tunnels atomic.Int32
 	// The second tunnel's rebind waits 200 ms: an address changed event sent
 	// before the rebind lets the datagram below reach an unbound port.
-	s, _ := startSupervisor(t, srv, 20*time.Millisecond, func() {
+	s, _ := startSupervisor(t, srv, 20*time.Millisecond, func(*Tunnel) {
 		if tunnels.Add(1) == 2 {
 			time.Sleep(200 * time.Millisecond)
 		}
@@ -480,7 +480,8 @@ func TestDurableSocketRules(t *testing.T) {
 		fc := newFake()
 		fc.write = func() error { return nil }
 		setConn(d, fc) // a write that reached the socket would succeed
-		for _, a := range []net.Addr{&net.IPAddr{IP: net.IPv4(10, 88, 0, 1)}, nil, (*net.UDPAddr)(nil)} {
+		for _, a := range []net.Addr{&net.IPAddr{IP: net.IPv4(10, 88, 0, 1)}, nil, (*net.UDPAddr)(nil),
+			&net.UDPAddr{Port: 9}, &net.UDPAddr{IP: net.IP{10, 88, 0, 1, 0}, Port: 9}} {
 			if _, err := d.WriteTo([]byte("x"), a); err == nil {
 				t.Errorf("WriteTo %#v succeeded", a)
 			}
@@ -573,16 +574,26 @@ func TestDurableSocketUnderConcurrentRebinds(t *testing.T) {
 func TestSupervisorSocketSurvivesATunnelThatDiesBeforeTheRebind(t *testing.T) {
 	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
 	var tunnels atomic.Int32
-	s, _ := startSupervisor(t, srv, 20*time.Millisecond, func() {
+	var ended atomic.Bool
+	s, _ := startSupervisor(t, srv, 20*time.Millisecond, func(tn *Tunnel) {
 		if tunnels.Add(1) == 2 {
 			srv.Message(0, "RESTART")
-			time.Sleep(300 * time.Millisecond)
+			// Done closes after the stack is torn down, so the rebind
+			// below certainly fails.
+			select {
+			case <-tn.Done():
+				ended.Store(true)
+			case <-time.After(5 * time.Second):
+			}
 		}
 	})
 	pc := listen(t, s, 5000)
 	awaitEvent(t, s, EventConnected)
 	restart(t, s, srv)
 	awaitEvent(t, s, EventConnected) // the second tunnel, already ended
+	if !ended.Load() {
+		t.Fatal("the second tunnel did not end before its rebind; the test did not reach its path")
+	}
 	awaitEvent(t, s, EventDisconnected)
 	awaitEvent(t, s, EventConnected)
 	send(t, srv, netip.AddrPortFrom(firstLocal, 5000), "third")
@@ -637,7 +648,10 @@ func TestSupervisorZeroLengthRead(t *testing.T) {
 	out := make(chan error, 1)
 	go func() { _, _, err := pc.ReadFrom(nil); out <- err }()
 	select {
-	case <-out:
+	case err := <-out:
+		if err == nil || timedOut(err) || errors.Is(err, net.ErrClosed) {
+			t.Fatalf("a zero-length read returned %v, want the socket's own error", err)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("a zero-length read on a live tunnel did not return within 1 s")
 	}
@@ -724,6 +738,8 @@ func TestSupervisorEventFields(t *testing.T) {
 		}
 		if e := awaitEvent(t, s, EventDisconnected); !errors.Is(e.Err, KindClosedByServer) {
 			t.Fatalf("disconnected Err %v, want closed by server", e.Err)
+		} else if e.Wait != 20*time.Millisecond {
+			t.Fatalf("disconnected Wait %v, want the 20ms retry after a short tunnel", e.Wait)
 		}
 	})
 	t.Run("attempt failed", func(t *testing.T) {

@@ -6,7 +6,9 @@
 // It shows the contract's shape and is not a production store. It has no
 // authentication and no TLS, and a restarted Coordinator forgets the
 // history, which a real store must not: a forgotten refusal is an attempt
-// the server still counts.
+// the server still counts. A client also sets how long its records are
+// kept, through the policy window it sends; a real coordinator caps that
+// or knows its clients.
 package sharedstore
 
 import (

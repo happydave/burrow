@@ -83,6 +83,34 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// retry is the backoff's base and cap.
+func (r *Redialer) retry() (base, maxWait time.Duration) {
+	base, maxWait = r.cfg.ConnectRetry, r.cfg.ConnectRetryCap
+	if base == 0 {
+		base = DefaultConnectRetry
+	}
+	if maxWait == 0 {
+		maxWait = DefaultConnectRetryCap
+	}
+	return base, maxWait
+}
+
+// after is what Next makes of a tunnel that has ended: the failure count it
+// carries on with, the wait before its next attempt, and whether it stops
+// instead, for a HALT (spec notes 9). A tunnel that lasted under stableFor
+// counts as a failure; a longer one resets the count.
+func (r *Redialer) after(p *Tunnel) (failures int, wait time.Duration, stop bool) {
+	if errors.Is(p.Err(), KindHalted) {
+		return r.failures, 0, true
+	}
+	failures = 0
+	if p.ended.Sub(p.established) < stableFor {
+		failures = r.failures + 1
+	}
+	base, maxWait := r.retry()
+	return failures, backoff(failures, base, maxWait), false
+}
+
 // Next returns a newly established tunnel. It closes the tunnel it
 // returned last if that is still open, waits as the backoff requires, and
 // connects, repeating until a tunnel is established, ctx ends, or the
@@ -94,23 +122,13 @@ func (r *Redialer) Next(ctx context.Context) (*Tunnel, error) {
 	if p := r.prev; p != nil {
 		r.prev = nil
 		_ = p.Close()
-		if err := p.Err(); errors.Is(err, KindHalted) {
-			// The server asked this client not to reconnect (spec notes 9).
-			return nil, err
+		failures, _, stop := r.after(p)
+		if stop {
+			return nil, p.Err()
 		}
-		if p.ended.Sub(p.established) < stableFor {
-			r.failures++
-		} else {
-			r.failures = 0
-		}
+		r.failures = failures
 	}
-	base, maxWait := r.cfg.ConnectRetry, r.cfg.ConnectRetryCap
-	if base == 0 {
-		base = DefaultConnectRetry
-	}
-	if maxWait == 0 {
-		maxWait = DefaultConnectRetryCap
-	}
+	base, maxWait := r.retry()
 	for {
 		if d := backoff(r.failures, base, maxWait); d > 0 {
 			if err := r.sleep(ctx, d); err != nil {
