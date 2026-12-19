@@ -73,30 +73,131 @@ func (u *uncounted) Records(_ context.Context, domain string) ([]burrow.Admissio
 	return out, nil
 }
 
-// TestSuiteRejectsAStoreThatDoesNotCountPending runs the suite on a broken
-// store in a child process, since a failing subtest would fail this test
-// too, and checks the suite failed it at the case it breaks.
-func TestSuiteRejectsAStoreThatDoesNotCountPending(t *testing.T) {
-	if os.Getenv("ADMISSIONTEST_BROKEN") == "1" {
+// history is a store that makes its IDs with the number a handle gives.
+type history struct {
+	mu sync.Mutex
+	rs []burrow.AdmissionRecord
+}
+
+func (h *history) domain(d string) []burrow.AdmissionRecord {
+	var out []burrow.AdmissionRecord
+	for _, r := range h.rs {
+		if r.Domain == d {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (h *history) reserve(ctx context.Context, id func() int, domain, remote string, p burrow.AdmissionPolicy, now time.Time) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !burrow.AdmissionAllowed(h.domain(domain), p, now) {
+		return "", burrow.ErrAdmissionRefused
+	}
+	r := burrow.AdmissionRecord{ID: strconv.Itoa(id()), Domain: domain, Remote: remote, Time: now, Outcome: burrow.OutcomePending, Window: p.Window}
+	h.rs = append(h.rs, r)
+	return r.ID, nil
+}
+
+func (h *history) Complete(_ context.Context, id string, o burrow.AdmissionOutcome) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i := range h.rs {
+		if h.rs[i].ID == id {
+			h.rs[i].Outcome = o
+			return nil
+		}
+	}
+	return errors.New("no such record")
+}
+
+func (h *history) Records(_ context.Context, domain string) ([]burrow.AdmissionRecord, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.domain(domain), nil
+}
+
+// perDomain numbers each domain's attempts from one, so two domains share
+// IDs.
+type perDomain struct{ *history }
+
+func (s perDomain) Reserve(ctx context.Context, domain, remote string, p burrow.AdmissionPolicy, now time.Time) (string, error) {
+	return s.reserve(ctx, func() int { return len(s.domain(domain)) + 1 }, domain, remote, p, now)
+}
+
+// perHandle numbers each handle's attempts from one, as a store that counts
+// within one process would.
+type perHandle struct {
+	*history
+	n *int // guarded by the history's lock
+}
+
+func (s perHandle) Reserve(ctx context.Context, domain, remote string, p burrow.AdmissionPolicy, now time.Time) (string, error) {
+	return s.reserve(ctx, func() int { *s.n++; return *s.n }, domain, remote, p, now)
+}
+
+// hidesEstablished leaves established attempts out of Records.
+type hidesEstablished struct{ burrow.AdmissionStore }
+
+func (h hidesEstablished) Records(ctx context.Context, domain string) ([]burrow.AdmissionRecord, error) {
+	rs, err := h.AdmissionStore.Records(ctx, domain)
+	return slices.DeleteFunc(rs, func(r burrow.AdmissionRecord) bool { return r.Outcome == burrow.OutcomeEstablished }), err
+}
+
+// TestSuiteRejectsWrongStores runs the suite on each store in a child
+// process, since a failing subtest would fail this test too, and reads
+// which cases failed. The memory store is the control.
+func TestSuiteRejectsWrongStores(t *testing.T) {
+	const env = "ADMISSIONTEST_STORE"
+	// itself is a fresh history whose every handle is s.
+	itself := func(s burrow.AdmissionStore) func() burrow.AdmissionStore {
+		return func() burrow.AdmissionStore { return s }
+	}
+	stores := map[string]struct {
+		fresh func() func() burrow.AdmissionStore
+		want  string // the case that rejects it
+	}{
+		"memory":            {func() func() burrow.AdmissionStore { return itself(burrow.NewMemoryStore()) }, ""},
+		"uncounted":         {func() func() burrow.AdmissionStore { return itself(&uncounted{}) }, "limit"},
+		"per-domain IDs":    {func() func() burrow.AdmissionStore { return itself(perDomain{&history{}}) }, "ids"},
+		"hides established": {func() func() burrow.AdmissionStore { return itself(hidesEstablished{burrow.NewMemoryStore()}) }, "complete"},
+		"per-handle IDs": {func() func() burrow.AdmissionStore {
+			h := &history{}
+			return func() burrow.AdmissionStore { return perHandle{h, new(int)} }
+		}, "ids"},
+	}
+	if name := os.Getenv(env); name != "" {
 		admissiontest.Run(t, func(*testing.T) func() burrow.AdmissionStore {
-			s := &uncounted{}
-			return func() burrow.AdmissionStore { return s }
+			return stores[name].fresh()
 		})
 		return
 	}
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSuiteRejectsAStoreThatDoesNotCountPending$", "-test.v")
-	cmd.Env = append(os.Environ(), "ADMISSIONTEST_BROKEN=1")
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("the suite passed a store that does not count pending records:\n%s", out)
-	}
-	var failed []string
-	for _, l := range strings.Split(string(out), "\n") {
-		if f, ok := strings.CutPrefix(strings.TrimSpace(l), "--- FAIL: TestSuiteRejectsAStoreThatDoesNotCountPending/"); ok {
-			failed = append(failed, strings.Fields(f)[0])
-		}
-	}
-	if !slices.Contains(failed, "limit") {
-		t.Fatalf("failed cases %q, want limit among them:\n%s", failed, out)
+	for name, st := range stores {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSuiteRejectsWrongStores$", "-test.v")
+			cmd.Env = append(os.Environ(), env+"="+name)
+			out, err := cmd.CombinedOutput()
+			var failed []string
+			passed := 0
+			for _, l := range strings.Split(string(out), "\n") {
+				l = strings.TrimSpace(l)
+				if f, ok := strings.CutPrefix(l, "--- FAIL: TestSuiteRejectsWrongStores/"); ok {
+					failed = append(failed, strings.Fields(f)[0])
+				}
+				if strings.HasPrefix(l, "--- PASS: TestSuiteRejectsWrongStores/") {
+					passed++
+				}
+			}
+			switch {
+			case st.want == "" && (err != nil || len(failed) > 0 || passed == 0):
+				t.Fatalf("the suite gave %v with %d cases passed and %q failed, want a pass:\n%s", err, passed, failed, out)
+			case st.want != "" && (err == nil || !slices.Contains(failed, st.want)):
+				t.Fatalf("the suite gave %v with the cases %q failed, want %q among them:\n%s", err, failed, st.want, out)
+			}
+		})
 	}
 }

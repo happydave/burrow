@@ -62,7 +62,8 @@ type Server struct {
 	badCert tls.Certificate
 	opts    Options
 	resets  atomic.Int64
-	wg      sync.WaitGroup
+	wg      sync.WaitGroup // the clients' goroutines
+	served  chan struct{}  // closed when serve has left
 
 	mu      sync.Mutex
 	clients []*client
@@ -78,25 +79,35 @@ func StartSilent(t testing.TB) *Server { return Start(t, Options{}) }
 // Start starts a server with the given options; it stops at the test's end.
 func Start(t testing.TB, opts Options) *Server {
 	t.Helper()
+	s := start(t, opts)
+	t.Cleanup(s.stop)
+	return s
+}
+
+func start(t testing.TB, opts Options) *Server {
+	t.Helper()
 	var lc net.ListenConfig
 	pc, err := lc.ListenPacket(context.Background(), "udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	pool, cert, bad := identity(t)
-	s := &Server{pc: pc, Pool: pool, cert: cert, badCert: bad, opts: opts}
-	s.wg.Add(1)
+	s := &Server{pc: pc, Pool: pool, cert: cert, badCert: bad, opts: opts, served: make(chan struct{})}
 	go s.serve()
-	t.Cleanup(func() {
-		pc.Close()
-		s.mu.Lock()
-		for _, c := range s.clients {
-			c.close()
-		}
-		s.mu.Unlock()
-		s.wg.Wait()
-	})
 	return s
+}
+
+// stop ends the server and waits for its goroutines. serve adds clients
+// and starts their keys, so the clients are closed only once it has left.
+func (s *Server) stop() {
+	s.pc.Close()
+	<-s.served
+	s.mu.Lock()
+	for _, c := range s.clients {
+		c.close()
+	}
+	s.mu.Unlock()
+	s.wg.Wait()
 }
 
 // Addr is the server's host:port.
@@ -177,6 +188,7 @@ func (s *Server) Received(id uint8) []string {
 type Arrival struct {
 	Key  uint8
 	Time time.Time
+	IP   []byte // the packet inside, or a ping's payload
 }
 
 // Arrivals returns the data packets the latest client sent, in order.
@@ -242,7 +254,7 @@ func identity(t testing.TB) (*x509.CertPool, tls.Certificate, tls.Certificate) {
 }
 
 func (s *Server) serve() {
-	defer s.wg.Done()
+	defer close(s.served)
 	byID := map[wire.SessionID]*client{}
 	buf := make([]byte, wire.MaxDatagram+1)
 	var lastData *client
@@ -542,8 +554,8 @@ func (c *client) data(b []byte) {
 		c.mu.Unlock()
 		return
 	}
-	c.arrivals = append(c.arrivals, Arrival{Key: id, Time: time.Now()})
 	ip, ok := datachan.Unframe(pt)
+	c.arrivals = append(c.arrivals, Arrival{Key: id, Time: time.Now(), IP: append([]byte(nil), ip...)})
 	var out []byte
 	if ok && !datachan.IsPing(ip) {
 		out, _, _ = k.sealer.Seal(pt)

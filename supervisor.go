@@ -91,6 +91,9 @@ func (s *Supervisor) run(parent, ctx context.Context) {
 			case <-tn.Done():
 				ended = true
 			case <-ctx.Done():
+				// The sockets learn of the end before the tunnel closes under
+				// them, so a write it fails can say which end it was.
+				s.end(parent, nil)
 				_ = tn.Close()
 				ended = true
 			}
@@ -106,6 +109,14 @@ func (s *Supervisor) run(parent, ctx context.Context) {
 			break
 		}
 	}
+	s.end(parent, err)
+	s.cancel()
+	close(s.done)
+}
+
+// end records why the Supervisor ended and ends its sockets: nothing after
+// Close, parent's error when that context ended, otherwise err.
+func (s *Supervisor) end(parent context.Context, err error) {
 	s.mu.Lock()
 	switch {
 	case s.closed:
@@ -126,13 +137,12 @@ func (s *Supervisor) run(parent, ctx context.Context) {
 	for _, d := range socks {
 		d.end(sockErr)
 	}
-	s.cancel()
-	close(s.done)
 }
 
 // up rebinds the sockets to tn, then sends the tunnel's buffered events,
 // connected, and address changed when the address differs from the last
-// tunnel's.
+// tunnel's. A tunnel that has already ended has its ended event among those
+// buffered; that one is sent last.
 func (s *Supervisor) up(tn *Tunnel) {
 	s.mu.Lock()
 	prev := s.local
@@ -141,11 +151,14 @@ func (s *Supervisor) up(tn *Tunnel) {
 		_ = d.bind(tn)
 	}
 	s.mu.Unlock()
-	s.drain(tn)
+	ended := s.drain(tn)
 	s.forward(Event{Kind: EventConnected, Time: time.Now(), Stage: StageEstablished, Reason: tn.RemoteAddr().String(),
 		Remote: tn.RemoteAddr(), Local: tn.LocalAddr()})
 	if prev.IsValid() && prev != tn.LocalAddr() {
 		s.forward(Event{Kind: EventAddressChanged, Time: time.Now(), Stage: StageEstablished, PrevLocal: prev, Local: tn.LocalAddr()})
+	}
+	if ended != nil {
+		s.forward(*ended)
 	}
 }
 
@@ -158,7 +171,9 @@ func (s *Supervisor) down(tn *Tunnel, wait time.Duration) {
 		d.unbind()
 	}
 	s.mu.Unlock()
-	s.drain(tn)
+	if ended := s.drain(tn); ended != nil {
+		s.forward(*ended)
+	}
 	reason, err := "closed", tn.Err()
 	if err != nil {
 		reason = err.Error()
@@ -166,13 +181,18 @@ func (s *Supervisor) down(tn *Tunnel, wait time.Duration) {
 	s.forward(Event{Kind: EventDisconnected, Time: time.Now(), Reason: reason, Err: err, Wait: wait})
 }
 
-func (s *Supervisor) drain(tn *Tunnel) {
+// drain sends tn's buffered events, except its ended event, the last a
+// tunnel emits, which it returns for the caller to send.
+func (s *Supervisor) drain(tn *Tunnel) *Event {
 	for {
 		select {
 		case e := <-tn.Events():
+			if e.Kind == EventEnded {
+				return &e
+			}
 			s.forward(e)
 		default:
-			return
+			return nil
 		}
 	}
 }
@@ -222,7 +242,9 @@ func (s *Supervisor) Close() error {
 	return nil
 }
 
-// Tunnel returns the current tunnel, or nil between tunnels.
+// Tunnel returns the current tunnel, or nil between tunnels. Its Events
+// channel belongs to the Supervisor: an event a caller takes there is
+// missing from Supervisor.Events, and no Lost counts it.
 func (s *Supervisor) Tunnel() *Tunnel {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -388,29 +410,37 @@ func (d *durableUDP) unbind() {
 	d.changed(true)
 }
 
+// end records the Supervisor's end. A tunnel still up is closed after it,
+// which ends a call in progress, and then unbinds d.
 func (d *durableUDP) end(err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.err == nil {
 		d.err = err
 	}
-	if d.cur != nil {
-		_ = d.cur.Close()
-		d.cur, d.tending = nil, nil
-	}
 	d.changed(true)
+}
+
+// over is the error every later read and write returns once d is closed or
+// its Supervisor has ended; with mu held.
+func (d *durableUDP) over(op string) error {
+	switch {
+	case d.shut:
+		return d.opErr(op, net.ErrClosed)
+	case d.err != nil:
+		return d.opErr(op, d.err)
+	}
+	return nil
 }
 
 // state is what a read or write acts on, or the error that stops it.
 func (d *durableUDP) state(op string) (cur net.PacketConn, tending <-chan struct{}, wake chan struct{}, gen uint64, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	switch {
-	case d.shut:
-		return nil, nil, nil, 0, d.opErr(op, net.ErrClosed)
-	case d.err != nil:
-		return nil, nil, nil, 0, d.opErr(op, d.err)
-	case d.cur == nil && d.bindErr != nil && !closedCh(d.bindEnding):
+	if err := d.over(op); err != nil {
+		return nil, nil, nil, 0, err
+	}
+	if d.cur == nil && d.bindErr != nil && !closedCh(d.bindEnding) {
 		return nil, nil, nil, 0, d.opErr(op, d.bindErr)
 	}
 	return d.cur, d.tending, d.wake, d.gen, nil
@@ -508,6 +538,14 @@ func (d *durableUDP) WriteTo(b []byte, addr net.Addr) (int, error) {
 	}
 	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
 		return n, err
+	}
+	// A close or the Supervisor's end fails a write in progress too, and is
+	// what the next write would report.
+	d.mu.Lock()
+	over := d.over("write")
+	d.mu.Unlock()
+	if over != nil {
+		return 0, over
 	}
 	if d.gone(tending, gen) {
 		return 0, d.opErr("write", ErrNoTunnel)

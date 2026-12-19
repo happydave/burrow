@@ -2,6 +2,35 @@
 
 Versions before 1.0 may change the API.
 
+## Unreleased
+
+### Changed
+
+- AUTH_FAILED on a running tunnel ends the `Redialer`, and so a `Supervisor`, as it already did
+  during a connect. Before, burrow tried once more.
+- An `AdmissionPolicy` whose window is zero or negative is refused: `Connect`, `Supervise` and
+  `Redialer.Next` return an error naming `Config.AdmissionPolicy`, and `AdmissionAllowed` allows
+  nothing under it. Before, such a policy allowed every attempt.
+- The sockets and connections a `Tunnel` returns are burrow's own types around gVisor's. Their
+  methods are the same; a type assertion to a `gonet` type no longer holds.
+- `admissiontest` checks more. It requires every outcome to be in `Records`, and IDs that differ
+  across domains and handles, so a store that passed before may fail now.
+- The `AdmissionStore` documentation states three more parts of the contract: IDs are unique across
+  domains, a `Reserve` canceled after it was recorded leaves a pending record, and a store bounds its
+  own wait on a network.
+
+### Fixed
+
+- A passed deadline on any socket or connection matches `os.ErrDeadlineExceeded`, as `net`'s own
+  do. Before, only `Timeout()` told it apart.
+- A write in progress when a `Supervisor`'s socket is closed returns `net.ErrClosed`, and one in
+  progress when the `Supervisor` ends returns the error later writes get. Before, either could
+  return `ErrNoTunnel`.
+- The `ended` event of a tunnel that ends while it is coming up is sent after its `connected` and
+  `address changed`, not before.
+- The `sharedstore` example's coordinator refuses a reservation whose time is missing, too old or
+  more than an hour ahead, and its client gives up on a request after 10 seconds.
+
 ## v0.2.0 (2026-12-02)
 
 A store shared by several hosts can now keep the admission guard's history. A `Supervisor` keeps

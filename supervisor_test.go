@@ -2,11 +2,13 @@ package burrow
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -147,17 +149,35 @@ func TestSupervisorSocketSurvivesARestart(t *testing.T) {
 func TestSupervisorAddressChange(t *testing.T) {
 	srv := fakeserver.Start(t, fakeserver.Options{Pushes: []string{pushWith("10.88.0.4"), pushWith("10.88.0.6")}})
 	var tunnels atomic.Int32
-	// The second tunnel's rebind waits 200 ms: an address changed event sent
-	// before the rebind lets the datagram below reach an unbound port.
+	var sock atomic.Pointer[durableUDP]
+	var freed atomic.Pointer[time.Time]
+	// The test holds the socket's lock for 200 ms as the second tunnel comes
+	// up. The rebind needs that lock, so events sent after the rebind are no
+	// older than its release.
 	s, _ := startSupervisor(t, srv, 20*time.Millisecond, func(*Tunnel) {
-		if tunnels.Add(1) == 2 {
-			time.Sleep(200 * time.Millisecond)
+		if tunnels.Add(1) != 2 {
+			return
 		}
+		d := sock.Load()
+		d.mu.Lock()
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			now := time.Now()
+			freed.Store(&now)
+			d.mu.Unlock()
+		}()
 	})
 	pc := listen(t, s, 5000)
+	sock.Store(pc.(*durableUDP))
 	awaitEvent(t, s, EventConnected)
 	restart(t, s, srv)
+	up := awaitEvent(t, s, EventConnected)
 	e := awaitEvent(t, s, EventAddressChanged)
+	for _, ev := range []Event{up, e} {
+		if at := freed.Load(); at == nil || ev.Time.Before(*at) {
+			t.Fatalf("%s was sent before the socket was rebound", ev.Kind)
+		}
+	}
 	second := netip.MustParseAddr("10.88.0.6")
 	send(t, srv, netip.AddrPortFrom(second, 5000), "moved")
 	if e.PrevLocal != firstLocal || e.Local != second {
@@ -180,6 +200,12 @@ func TestSupervisorWriteInTheGap(t *testing.T) {
 	pc := listen(t, s, 5000)
 	awaitEvent(t, s, EventConnected)
 	restart(t, s, srv)
+	// A deadline that has passed does not hide that there is no tunnel.
+	_ = pc.SetWriteDeadline(time.Now().Add(-time.Second))
+	if _, err := pc.WriteTo([]byte("late"), udpServer); !errors.Is(err, ErrNoTunnel) {
+		t.Fatalf("write in the gap past its deadline: %v, want ErrNoTunnel", err)
+	}
+	_ = pc.SetWriteDeadline(time.Time{})
 	start := time.Now()
 	_, err := pc.WriteTo([]byte("lost"), net.UDPAddrFromAddrPort(serverSide))
 	if !errors.Is(err, ErrNoTunnel) {
@@ -287,6 +313,8 @@ func TestSupervisorEnds(t *testing.T) {
 		if s.Err() != nil {
 			t.Fatalf("Err after Close: %v", s.Err())
 		}
+		awaitEvent(t, s, EventEnded)
+		awaitEvent(t, s, EventDisconnected)
 		if res := await(t, r, time.Second, "the read at Close"); !errors.Is(res.err, net.ErrClosed) {
 			t.Fatalf("read at Close: %v, want net.ErrClosed", res.err)
 		}
@@ -436,6 +464,46 @@ func TestDurableSocketRules(t *testing.T) {
 		unblock()
 		if err := <-out; !errors.Is(err, ErrNoTunnel) {
 			t.Fatalf("write racing an unbind: %v, want ErrNoTunnel", err)
+		}
+	})
+	t.Run("a write failed by a close or the Supervisor's end says so", func(t *testing.T) {
+		halted := &Error{Stage: StageEstablished, Kind: KindHalted}
+		for _, c := range []struct {
+			name string
+			act  func(*durableUDP)
+			want error
+		}{
+			{"close", func(d *durableUDP) { _ = d.Close() }, net.ErrClosed},
+			{"end", func(d *durableUDP) { d.end(halted) }, halted},
+		} {
+			d := newSocket()
+			fc := newFake()
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(unblock)
+			fc.write = func() error { close(entered); <-release; return errors.New("endpoint is closed for send") }
+			close(setConn(d, fc))
+			out := make(chan error, 1)
+			go func() { _, err := d.WriteTo([]byte("x"), udpServer); out <- err }()
+			<-entered
+			c.act(d)
+			unblock()
+			if err := <-out; !errors.Is(err, c.want) || errors.Is(err, ErrNoTunnel) {
+				t.Errorf("%s: the write gave %v, want %v", c.name, err, c.want)
+			}
+		}
+	})
+	t.Run("a timeout on an ending tunnel is still a timeout", func(t *testing.T) {
+		d := newSocket()
+		fc := newFake()
+		fc.read = func() (string, error) { return "", &net.OpError{Op: "read", Err: os.ErrDeadlineExceeded} }
+		fc.write = func() error { return &net.OpError{Op: "write", Err: os.ErrDeadlineExceeded} }
+		close(setConn(d, fc))
+		if res := await(t, readOnce(d), time.Second, "the timed-out read"); !errors.Is(res.err, os.ErrDeadlineExceeded) {
+			t.Errorf("read: %v, want a timeout", res.err)
+		}
+		if _, err := d.WriteTo([]byte("x"), udpServer); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("write: %v, want a timeout", err)
 		}
 	})
 	t.Run("an ending tunnel's read error waits for the next bind", func(t *testing.T) {
@@ -820,4 +888,224 @@ func TestSupervisorLeavesNoGoroutines(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// TestSupervisorWriteAtTheEnd closes a Supervisor, or ends its context,
+// under writers on a live tunnel.
+func TestSupervisorWriteAtTheEnd(t *testing.T) {
+	const rounds, writers = 10, 4
+	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
+	for _, c := range []struct {
+		name string
+		end  func(s *Supervisor, cancel context.CancelFunc)
+		want error
+	}{
+		{"close", func(s *Supervisor, _ context.CancelFunc) { _ = s.Close() }, net.ErrClosed},
+		{"context", func(_ *Supervisor, cancel context.CancelFunc) { cancel() }, context.Canceled},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			wrong := 0
+			for range rounds {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				cfg := walkConfig(srv, srv.Addr())
+				cfg.AdmissionStore = NewMemoryStore()
+				s, err := Supervise(ctx, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				pc := listen(t, s, 5000)
+				awaitEvent(t, s, EventConnected)
+				errs := make(chan error, writers)
+				for range writers {
+					go func() {
+						for {
+							if _, err := pc.WriteTo([]byte("x"), udpServer); err != nil {
+								errs <- err
+								return
+							}
+						}
+					}()
+				}
+				time.Sleep(5 * time.Millisecond)
+				c.end(s, cancel)
+				for range writers {
+					select {
+					case err := <-errs:
+						if !errors.Is(err, c.want) || errors.Is(err, ErrNoTunnel) {
+							wrong++
+							t.Logf("a writer's first error: %v", err)
+						}
+					case <-time.After(5 * time.Second):
+						t.Fatal("a writer is still writing 5 s after the end")
+					}
+				}
+			}
+			if wrong > 0 {
+				t.Errorf("%d of %d writers did not get %v first", wrong, rounds*writers, c.want)
+			}
+		})
+	}
+}
+
+// TestSupervisorEndedIsSentAfterConnected ends the second tunnel before its
+// sockets are bound.
+func TestSupervisorEndedIsSentAfterConnected(t *testing.T) {
+	srv := fakeserver.Start(t, fakeserver.Options{Pushes: []string{pushWith("10.88.0.4"), pushWith("10.88.0.6")}})
+	var tunnels atomic.Int32
+	s, _ := startSupervisor(t, srv, 20*time.Millisecond, func(tn *Tunnel) {
+		if tunnels.Add(1) != 2 {
+			return
+		}
+		if !srv.Message(0, "RESTART") {
+			t.Error("the fake server could not send RESTART")
+		}
+		select {
+		case <-tn.Done():
+		case <-time.After(5 * time.Second):
+			t.Error("the second tunnel did not end")
+		}
+	})
+	listen(t, s, 5000)
+	awaitEvent(t, s, EventConnected)
+	restart(t, s, srv)
+	want := []EventKind{EventConnected, EventAddressChanged, EventEnded, EventDisconnected}
+	var got []EventKind
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for len(got) < len(want) {
+		select {
+		case e := <-s.Events():
+			if slices.Contains(want, e.Kind) {
+				got = append(got, e.Kind)
+			}
+		case <-timer.C:
+			t.Fatalf("events %q within 10 s, want %q", got, want)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("events %q, want %q", got, want)
+	}
+}
+
+// TestSupervisorSendsEndedOnce: an ordinary reconnect sends the tunnel's
+// ended event once, before disconnected.
+func TestSupervisorSendsEndedOnce(t *testing.T) {
+	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
+	s, _ := startSupervisor(t, srv, 20*time.Millisecond, nil)
+	awaitEvent(t, s, EventConnected)
+	if !srv.Message(0, "RESTART") {
+		t.Fatal("the fake server could not send RESTART")
+	}
+	ended := 0
+	for timer := time.After(10 * time.Second); ; {
+		select {
+		case e := <-s.Events():
+			switch e.Kind {
+			case EventEnded:
+				ended++
+			case EventDisconnected:
+				if ended != 1 {
+					t.Fatalf("%d ended events before disconnected, want 1", ended)
+				}
+				return
+			}
+		case <-timer:
+			t.Fatal("no disconnected event within 10 s")
+		}
+	}
+}
+
+func TestSupervisorCountsADroppedEnded(t *testing.T) {
+	s := &Supervisor{events: make(chan Event, 1)}
+	tn := newTunnel(nil)
+	tn.emit(Event{Kind: EventEnded})
+	s.up(tn)
+	if e := <-s.events; e.Kind != EventConnected || e.Lost != 0 {
+		t.Fatalf("first event %q with Lost %d, want connected with 0", e.Kind, e.Lost)
+	}
+	s.forward(Event{Kind: EventDisconnected})
+	if e := <-s.events; e.Lost != 1 {
+		t.Fatalf("Lost %d on the event after a dropped ended, want 1", e.Lost)
+	}
+}
+
+func TestSupervisorEndsOnAuthFailed(t *testing.T) {
+	for _, msg := range []string{"AUTH_FAILED", "AUTH_FAILED,TEMP"} {
+		t.Run(msg, func(t *testing.T) {
+			srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
+			s, _ := startSupervisor(t, srv, 20*time.Millisecond, nil)
+			awaitEvent(t, s, EventConnected)
+			if !srv.Message(0, msg) {
+				t.Fatalf("the fake server could not send %s", msg)
+			}
+			if e := awaitEvent(t, s, EventDisconnected); e.Wait != 0 || !errors.Is(e.Err, KindAuthFailed) {
+				t.Errorf("disconnected carries %v and a wait of %v, want auth failed and none", e.Err, e.Wait)
+			}
+			select {
+			case <-s.Done():
+			case <-time.After(5 * time.Second):
+				t.Fatal("the supervisor did not end")
+			}
+			if !errors.Is(s.Err(), KindAuthFailed) {
+				t.Errorf("Err %v, want auth failed", s.Err())
+			}
+			if n := srv.Resets(); n != 1 {
+				t.Errorf("the server saw %d connects, want 1", n)
+			}
+		})
+	}
+}
+
+func TestSupervisorSocketDeadline(t *testing.T) {
+	srv := fakeserver.Start(t, fakeserver.Options{Push: fakeserver.Push})
+	s, _ := startSupervisor(t, srv, 20*time.Millisecond, nil)
+	pc := listen(t, s, 5000)
+	awaitEvent(t, s, EventConnected)
+	_ = pc.SetDeadline(time.Now().Add(-time.Second))
+	_, _, err := pc.ReadFrom(make([]byte, 10))
+	wantDeadline(t, "ReadFrom", "read", err)
+	_, err = pc.WriteTo([]byte("x"), udpServer)
+	wantDeadline(t, "WriteTo", "write", err)
+}
+
+// TestSupervisorWritesArrive reads at the server what the socket wrote on
+// each of two tunnels with different addresses.
+func TestSupervisorWritesArrive(t *testing.T) {
+	srv := fakeserver.Start(t, fakeserver.Options{Pushes: []string{pushWith("10.88.0.4"), pushWith("10.88.0.6")}})
+	s, _ := startSupervisor(t, srv, 20*time.Millisecond, nil)
+	pc := listen(t, s, 5000)
+	for i, want := range []struct{ from, payload string }{{"10.88.0.4:5000", "first"}, {"10.88.0.6:5000", "second"}} {
+		if i > 0 {
+			restart(t, s, srv)
+		}
+		awaitEvent(t, s, EventConnected)
+		if n, err := pc.WriteTo([]byte(want.payload), udpServer); err != nil || n != len(want.payload) {
+			t.Fatalf("write %d: %d, %v", i, n, err)
+		}
+		from, to, payload := awaitDatagram(t, srv)
+		if from.String() != want.from || to != serverSide || payload != want.payload {
+			t.Fatalf("the server got %q from %v to %v, want %q from %s to %v", payload, from, to, want.payload, want.from, serverSide)
+		}
+	}
+}
+
+// awaitDatagram returns the first UDP datagram the latest client sent.
+func awaitDatagram(t *testing.T, srv *fakeserver.Server) (from, to netip.AddrPort, payload string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		for _, a := range srv.Arrivals() {
+			p := a.IP
+			if len(p) < 28 || p[0] != 0x45 || p[9] != 17 {
+				continue // a ping
+			}
+			addr := func(ip, port int) netip.AddrPort {
+				return netip.AddrPortFrom(netip.AddrFrom4([4]byte(p[ip:ip+4])), binary.BigEndian.Uint16(p[port:]))
+			}
+			return addr(12, 20), addr(16, 22), string(p[28:])
+		}
+	}
+	t.Fatal("no datagram reached the server within 5 s")
+	return
 }

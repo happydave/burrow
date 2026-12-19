@@ -5,6 +5,7 @@ package admissiontest
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"testing"
 	"time"
@@ -42,6 +43,7 @@ var cases = []struct {
 	{"outcomes", outcomes},
 	{"window", window},
 	{"complete", complete},
+	{"ids", idsAreUniqueAcrossDomains},
 	{"records", records},
 	{"handles", sharedAcrossHandles},
 	{"atomic", atomicReservation},
@@ -189,15 +191,36 @@ func complete(t *testing.T, fresh func(*testing.T) func() burrow.AdmissionStore)
 	if err := s.Complete(t.Context(), "no-such-id", burrow.OutcomeRefused); err == nil {
 		t.Error("Complete of an unknown ID succeeded")
 	}
-	a := reserve(t, s, "d", policy, now)
-	b := reserve(t, s, "d", policy, now)
-	completeAs(t, s, a, burrow.OutcomeEstablished)
-	for _, r := range recordsOf(t, s, "d") {
-		want := map[string]burrow.AdmissionOutcome{a: burrow.OutcomeEstablished, b: burrow.OutcomePending}[r.ID]
-		if r.Outcome != want {
-			t.Errorf("record %s is %q, want %q", r.ID, r.Outcome, want)
-		}
+	want := map[string]burrow.AdmissionOutcome{}
+	for _, o := range []burrow.AdmissionOutcome{burrow.OutcomeEstablished, burrow.OutcomeRefused, burrow.OutcomeNotCounted} {
+		id := reserve(t, s, "d", policy, now)
+		completeAs(t, s, id, o)
+		want[id] = o
 	}
+	want[reserve(t, s, "d", policy, now)] = burrow.OutcomePending
+	got := map[string]burrow.AdmissionOutcome{}
+	for _, r := range recordsOf(t, s, "d") {
+		got[r.ID] = r.Outcome
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("Records gives the outcomes %v, want %v", got, want)
+	}
+}
+
+// idsAreUniqueAcrossDomains: Complete is given an ID alone, so a repeated
+// one would settle another domain's attempt.
+func idsAreUniqueAcrossDomains(t *testing.T, fresh func(*testing.T) func() burrow.AdmissionStore) {
+	open := fresh(t)
+	s, other := open(), open()
+	now := time.Now()
+	one := burrow.AdmissionPolicy{Limit: 1, Window: time.Hour}
+	a := reserve(t, s, "a", one, now)
+	b := reserve(t, other, "b", one, now)
+	if a == b {
+		t.Errorf("attempts in two domains share the ID %q", a)
+	}
+	completeAs(t, other, b, burrow.OutcomeNotCounted)
+	wantRefused(t, s, "a", one, now)
 }
 
 func records(t *testing.T, fresh func(*testing.T) func() burrow.AdmissionStore) {

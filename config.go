@@ -48,7 +48,8 @@ type Config struct {
 	Dialer Dialer
 	// AdmissionStore keeps attempt history for the admission guard. Nil
 	// means a store in this process's memory, shared by all Connect calls
-	// that leave it nil. AdmissionPolicy nil means DefaultAdmissionPolicy.
+	// that leave it nil. AdmissionPolicy nil means DefaultAdmissionPolicy;
+	// one that is set needs a window above zero.
 	// AdmissionDomain names the ban domain; empty means one domain for all
 	// of the configuration's remote hosts.
 	AdmissionStore  AdmissionStore
@@ -96,12 +97,18 @@ type Dialer interface {
 // the now it is given and not its own clock, and then, as one atomic step
 // with respect to every other Reserve on the same history, either refuses
 // or appends a pending record with a new non-empty ID, the domain, the
-// remote, now and the policy's window. A refusal wraps ErrAdmissionRefused
-// and adds no record.
-// Reserve returns promptly once ctx is done. Any error from Reserve stops
-// the attempt before a packet is sent; it is reported as kind
+// remote, now and the policy's window. The ID is unique across every domain
+// of the history, since Complete is given the ID alone. A refusal wraps
+// ErrAdmissionRefused and adds no record. A policy with no positive window
+// is refused.
+//
+// Reserve returns promptly once ctx is done. ctx may have no deadline, so a
+// store that waits on a network bounds its own wait. Any error from Reserve
+// stops the attempt before a packet is sent; it is reported as kind
 // KindAdmissionRefused at the link stage, or KindCanceled when the
-// attempt's context has ended.
+// attempt's context has ended. A Reserve canceled after the store recorded
+// it leaves a pending record that burrow has no ID to complete: it counts
+// until it leaves the window.
 //
 // A pending record counts as refused until it leaves the window, so an
 // attempt whose process died still counts, and so does a record whose
@@ -164,7 +171,7 @@ var ErrAdmissionStoreUnusable = admission.ErrStoreUnusable
 // the window counts except a not-counted one, and an established one
 // unless the policy counts those: a pending or unknown outcome counts as
 // refused. A record exactly a window old still counts, and one dated after
-// now counts.
+// now counts. A policy whose window is zero or negative allows nothing.
 func AdmissionAllowed(records []AdmissionRecord, p AdmissionPolicy, now time.Time) bool {
 	return admission.Allowed(records, p, now)
 }
@@ -201,6 +208,8 @@ func (c Config) validate() error {
 		return errors.New("burrow: Config.TunMTU must be from 576 to 65535")
 	case c.PushTimeout < 0 || c.HandshakeWindow < 0 || c.ConnectTimeout < 0 || c.ConnectRetry < 0 || c.ConnectRetryCap < 0:
 		return errors.New("burrow: negative timeout")
+	case c.AdmissionPolicy != nil && c.AdmissionPolicy.Window <= 0:
+		return fmt.Errorf("burrow: Config.AdmissionPolicy has a window of %v; the guard needs one above zero", c.AdmissionPolicy.Window)
 	}
 	for _, r := range c.Remotes {
 		if _, _, err := splitRemote(r); err != nil {

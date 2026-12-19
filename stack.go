@@ -203,7 +203,11 @@ func (s *stack) listenTCP(ap netip.AddrPort) (net.Listener, error) {
 		return nil, err
 	}
 	defer s.leave()
-	return gonet.ListenTCP(s.s, fullAddr(ap), ipv4.ProtocolNumber)
+	l, err := gonet.ListenTCP(s.s, fullAddr(ap), ipv4.ProtocolNumber)
+	if err != nil {
+		return nil, err
+	}
+	return tcpListener{l}, nil
 }
 
 func (s *stack) listenUDP(ap netip.AddrPort) (net.PacketConn, error) {
@@ -214,13 +218,24 @@ func (s *stack) listenUDP(ap netip.AddrPort) (net.PacketConn, error) {
 	return s.udp(&la, nil)
 }
 
+// udpSocket is what one gonet UDP endpoint serves as: a packet socket when
+// bound, a connection when dialed.
+type udpSocket interface {
+	net.Conn
+	net.PacketConn
+}
+
 // udp makes a UDP endpoint, bound to la or connected to ra.
-func (s *stack) udp(la, ra *tcpip.FullAddress) (*gonet.UDPConn, error) {
+func (s *stack) udp(la, ra *tcpip.FullAddress) (udpSocket, error) {
 	if err := s.enter(); err != nil {
 		return nil, err
 	}
 	defer s.leave()
-	return gonet.DialUDP(s.s, la, ra, ipv4.ProtocolNumber)
+	c, err := gonet.DialUDP(s.s, la, ra, ipv4.ProtocolNumber)
+	if err != nil {
+		return nil, err
+	}
+	return udpConn{c}, nil
 }
 
 // dialTCP connects to ra. The endpoint is made and its connect started
@@ -257,7 +272,7 @@ func (s *stack) dialTCP(ctx context.Context, ra tcpip.FullAddress) (net.Conn, er
 		ep.Close()
 		return nil, errors.New(terr.String())
 	}
-	return gonet.NewTCPConn(&wq, ep), nil
+	return tcpConn{gonet.NewTCPConn(&wq, ep)}, nil
 }
 
 // splitDeadline is the deadline for one of several addresses still to try:

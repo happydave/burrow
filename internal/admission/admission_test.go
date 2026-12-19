@@ -59,6 +59,11 @@ func TestAllowedRefusesWhatItExistsToRefuse(t *testing.T) {
 		{"established ones do not count by default", []Record{rec(time.Minute, Established), rec(2*time.Minute, Established), rec(3*time.Minute, Established), rec(4*time.Minute, NotCounted)}, DefaultPolicy, true},
 		{"live: one established and one refused stop a third", []Record{rec(time.Minute, Established), rec(2*time.Minute, Refused)}, LivePolicy, false},
 		{"live: one attempt leaves one", []Record{rec(time.Minute, Refused)}, LivePolicy, true},
+		{"live: the first attempt", nil, LivePolicy, true},
+		{"no window", nil, Policy{Limit: 3}, false},
+		{"a negative window", nil, Policy{Limit: 3, Window: -time.Second}, false},
+		{"no limit", nil, Policy{Window: time.Hour}, false},
+		{"the shortest window", nil, Policy{Limit: 3, Window: 1}, true},
 	}
 	for _, c := range cases {
 		if got := Allowed(c.records, c.p, now); got != c.want {

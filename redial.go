@@ -97,10 +97,10 @@ func (r *Redialer) retry() (base, maxWait time.Duration) {
 
 // after is what Next makes of a tunnel that has ended: the failure count it
 // carries on with, the wait before its next attempt, and whether it stops
-// instead, for a HALT (spec notes 9). A tunnel that lasted under stableFor
-// counts as a failure; a longer one resets the count.
+// instead, for a HALT or an AUTH_FAILED (spec notes 9). A tunnel that lasted
+// under stableFor counts as a failure; a longer one resets the count.
 func (r *Redialer) after(p *Tunnel) (failures int, wait time.Duration, stop bool) {
-	if errors.Is(p.Err(), KindHalted) {
+	if err := p.Err(); errors.Is(err, KindHalted) || errors.Is(err, KindAuthFailed) {
 		return r.failures, 0, true
 	}
 	failures = 0
@@ -117,7 +117,8 @@ func (r *Redialer) after(p *Tunnel) (failures int, wait time.Duration, stop bool
 // error is one retrying cannot fix (AUTH_FAILED, a rejected server
 // certificate, an unsupported pushed option, a HALT, an admission store
 // that cannot work, an invalid Config), which it returns. It also returns,
-// without connecting, a HALT that ended the previous tunnel.
+// without connecting, a HALT or an AUTH_FAILED that ended the previous
+// tunnel.
 func (r *Redialer) Next(ctx context.Context) (*Tunnel, error) {
 	if p := r.prev; p != nil {
 		r.prev = nil

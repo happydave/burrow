@@ -8,7 +8,9 @@
 // history, which a real store must not: a forgotten refusal is an attempt
 // the server still counts. A client also sets how long its records are
 // kept, through the policy window it sends; a real coordinator caps that
-// or knows its clients.
+// or knows its clients. The Coordinator does check the time a client sends:
+// one too old would be dropped at once and never count, and one far ahead
+// would hold its domain until that time had passed.
 package sharedstore
 
 import (
@@ -31,6 +33,14 @@ import (
 // keepFor is the least time the Coordinator keeps a record; one reserved
 // under a longer window is kept for that window.
 const keepFor = 24 * time.Hour
+
+// maxAhead is how far ahead of the Coordinator's clock a reservation's time
+// may be.
+const maxAhead = time.Hour
+
+// requestTimeout bounds a request by a Client with no HTTP client of its
+// own.
+var requestTimeout = 10 * time.Second
 
 // maxBody bounds a request or response body.
 const maxBody = 1 << 20
@@ -66,6 +76,10 @@ func (c *Coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var req reserveRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if age := time.Since(req.Now); age > max(keepFor, req.Policy.Window) || age < -maxAhead {
+			http.Error(w, fmt.Sprintf("now is %v, too far from the coordinator's clock", req.Now), http.StatusBadRequest)
 			return
 		}
 		id, ok := c.reserve(req)
@@ -158,7 +172,8 @@ func writeJSON(w http.ResponseWriter, v any) {
 // Client is a burrow.AdmissionStore kept by the Coordinator at URL.
 type Client struct {
 	URL string
-	// HTTP makes the requests; nil means http.DefaultClient.
+	// HTTP makes the requests; nil means a client that gives up on a request
+	// after 10 seconds.
 	HTTP *http.Client
 }
 
@@ -203,7 +218,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	}
 	hc := c.HTTP
 	if hc == nil {
-		hc = http.DefaultClient
+		hc = &http.Client{Timeout: requestTimeout}
 	}
 	resp, err := hc.Do(req)
 	if err != nil {

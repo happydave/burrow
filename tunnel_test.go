@@ -156,6 +156,10 @@ func TestConfigValidate(t *testing.T) {
 		{"no port", Config{Remotes: []string{"127.0.0.1"}, RootCAs: pool}, "127.0.0.1"},
 		{"port 0", Config{Remotes: []string{"127.0.0.1:0"}, RootCAs: pool}, "65535"},
 		{"tun-mtu 500", Config{Remotes: []string{"127.0.0.1:1"}, RootCAs: pool, TunMTU: 500}, "TunMTU"},
+		{"no admission window", Config{Remotes: []string{"127.0.0.1:1"}, RootCAs: pool, AdmissionPolicy: &AdmissionPolicy{Limit: 3}},
+			"Config.AdmissionPolicy has a window of 0s"},
+		{"negative admission window", Config{Remotes: []string{"127.0.0.1:1"}, RootCAs: pool, AdmissionPolicy: &AdmissionPolicy{Limit: 3, Window: -time.Second}},
+			"Config.AdmissionPolicy has a window of -1s"},
 	} {
 		// A dialer that fails the test shows nothing was sent.
 		c.cfg.Dialer = failDialer{t}
@@ -171,6 +175,27 @@ type failDialer struct{ t *testing.T }
 func (d failDialer) DialContext(context.Context, string, string) (net.Conn, error) {
 	d.t.Error("dialled despite an invalid config")
 	return nil, errors.New("unreachable")
+}
+
+// TestAdmissionPolicyWindow: each way to start a connection refuses a policy
+// with no window, and a window above zero or no policy is valid.
+func TestAdmissionPolicyWindow(t *testing.T) {
+	cfg := Config{Remotes: []string{"127.0.0.1:1"}, RootCAs: x509.NewCertPool(), Dialer: failDialer{t}, AdmissionPolicy: &AdmissionPolicy{Limit: 3}}
+	if s, err := Supervise(context.Background(), cfg); err == nil {
+		_ = s.Close()
+		t.Error("Supervise accepted a policy with no window")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := NewRedialer(cfg).Next(ctx); err == nil || !strings.Contains(err.Error(), "Config.AdmissionPolicy") {
+		t.Errorf("Next: %v, want an error naming Config.AdmissionPolicy", err)
+	}
+	for _, p := range []*AdmissionPolicy{nil, {Limit: 3, Window: 1}, &DefaultAdmissionPolicy, &admission.LivePolicy} {
+		cfg.AdmissionPolicy = p
+		if err := cfg.validate(); err != nil {
+			t.Errorf("policy %+v: %v", p, err)
+		}
+	}
 }
 
 // TestDefaultGuard shows Connect guards attempts with no store configured:

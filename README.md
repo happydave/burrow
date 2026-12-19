@@ -56,6 +56,10 @@ address, and `attempt failed` with the error and the wait before the next attemp
 rebound before those events are sent, so a caller that re-announces its address on them is already
 listening there. TCP and `DialContext` stay on the current tunnel (`Supervisor.Tunnel`).
 
+A `Redialer`, and so a `Supervisor`, stops by itself on an error that retrying cannot fix: the
+server's AUTH_FAILED or HALT, on a running tunnel as during a connect, a rejected certificate, an
+unsupported pushed option, an admission store that cannot work, or an invalid `Config`.
+
 ## Supported
 
 - **Transport:** UDP, to an ordered list of remotes. burrow moves to the next remote only while no
@@ -115,7 +119,9 @@ Some servers ban a source address after repeated refused connects. burrow counts
 ban domain (by default, all hosts of one configuration together) and refuses to start an attempt
 that would go over the policy. The default allows three refused attempts an hour; an attempt that
 the server answered but that did not become a tunnel counts as refused. The guard is always on: a
-caller can give it a looser policy, but not remove it. The history lives in memory by default, shared by every `Connect` in the process.
+caller can give it a looser policy, but not remove it. A policy needs a window above zero; one
+without is refused before anything is sent. The history lives in memory by default, shared by every
+`Connect` in the process.
 `NewFileStore` shares it between processes on one host. It uses `flock`, so it works on Unix
 systems only; elsewhere it refuses every attempt with an error saying so.
 

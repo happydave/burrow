@@ -185,15 +185,35 @@ func TestRedialerClosesPrevious(t *testing.T) {
 	}
 }
 
-// TestRedialerStopsAfterHalt: a tunnel the server ended with HALT is not
-// reconnected (spec notes 9).
-func TestRedialerStopsAfterHalt(t *testing.T) {
-	s := newScripted(nil)
-	prev := newTunnel(nil)
-	prev.err = &Error{Stage: StageEstablished, Kind: KindHalted}
-	close(prev.done)
-	s.r.prev = prev
-	if _, err := s.r.Next(context.Background()); !errors.Is(err, KindHalted) || s.calls != 0 {
-		t.Fatalf("after a HALT: %v after %d connects, want the HALT and none", err, s.calls)
+// TestRedialerAfterATunnelTheServerEnded: a tunnel the server ended with
+// HALT or AUTH_FAILED is not reconnected (spec notes 9), however long it
+// lasted; one it closed is.
+func TestRedialerAfterATunnelTheServerEnded(t *testing.T) {
+	for _, c := range []struct {
+		kind  Kind
+		life  time.Duration
+		calls int
+	}{
+		{KindHalted, 0, 0},
+		{KindAuthFailed, 0, 0},
+		{KindAuthFailed, 61 * time.Second, 0},
+		{KindClosedByServer, 0, 1},
+	} {
+		s := newScripted(nil)
+		prev := newTunnel(nil)
+		prev.err = &Error{Stage: StageEstablished, Kind: c.kind}
+		prev.established = time.Unix(1_000_000, 0)
+		prev.ended = prev.established.Add(c.life)
+		close(prev.done)
+		s.r.prev = prev
+		_, err := s.r.Next(context.Background())
+		switch {
+		case s.calls != c.calls:
+			t.Errorf("%v after %v: %d connects, want %d", c.kind, c.life, s.calls, c.calls)
+		case c.calls == 0 && (!errors.Is(err, c.kind) || len(s.waits) != 0):
+			t.Errorf("%v after %v: returned %v after the waits %v, want it at once", c.kind, c.life, err, s.waits)
+		case c.calls == 1 && err != nil:
+			t.Errorf("%v after %v: %v, want a new tunnel", c.kind, c.life, err)
+		}
 	}
 }
