@@ -82,7 +82,7 @@ type Record struct {
 // counts those, so a pending or unknown outcome counts as refused. A record
 // exactly a window old still counts; a record dated after now (the clock
 // stepped back) has a negative age, so it counts too. A policy whose window
-// is zero or negative would count no refusal, so it allows nothing.
+// is zero or negative allows nothing: no past refusal would count under it.
 func Allowed(records []Record, p Policy, now time.Time) bool {
 	if p.Window <= 0 {
 		return false

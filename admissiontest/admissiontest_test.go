@@ -73,7 +73,8 @@ func (u *uncounted) Records(_ context.Context, domain string) ([]burrow.Admissio
 	return out, nil
 }
 
-// history is a store that makes its IDs with the number a handle gives.
+// history is a store without its Reserve: each store below numbers its IDs
+// in its own wrong way.
 type history struct {
 	mu sync.Mutex
 	rs []burrow.AdmissionRecord
