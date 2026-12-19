@@ -9,8 +9,8 @@ import (
 )
 
 // udpConn, tcpConn and tcpListener are gonet's types with a passed deadline
-// reported as os.ErrDeadlineExceeded, as net's own sockets do. Every other
-// method is gonet's.
+// reported as os.ErrDeadlineExceeded, as net's own sockets do. A listener
+// accepts tcpConns. Every other method is gonet's.
 type (
 	udpConn     struct{ *gonet.UDPConn }
 	tcpConn     struct{ *gonet.TCPConn }

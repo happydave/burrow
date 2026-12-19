@@ -13,11 +13,14 @@ Versions before 1.0 may change the API.
   nothing under it. Before, such a policy allowed every attempt.
 - The sockets and connections a `Tunnel` returns are burrow's own types around gVisor's. Their
   methods are the same; a type assertion to a `gonet` type no longer holds.
-- `admissiontest` checks more. It requires every outcome to be in `Records`, and IDs that differ
-  across domains and handles, so a store that passed before may fail now.
-- The `AdmissionStore` documentation states three more parts of the contract: IDs are unique across
-  domains, a `Reserve` canceled after it was recorded leaves a pending record, and a store bounds its
-  own wait on a network.
+- `admissiontest` checks more, so a store that passed before may fail now. It requires every outcome
+  to be in `Records`, IDs that differ across domains and handles, and a refusal of a policy with no
+  positive window.
+- The `AdmissionStore` documentation states more of the contract: IDs are unique across domains, a
+  policy with no positive window is refused, a `Reserve` canceled after it was recorded leaves a
+  pending record, and a store bounds its own wait on a network.
+- Closing a `Supervisor`, or ending its context, ends its sockets before it closes the tunnel, so a
+  read or write that starts while the tunnel is closing fails at once.
 
 ### Fixed
 
@@ -29,7 +32,10 @@ Versions before 1.0 may change the API.
 - The `ended` event of a tunnel that ends while it is coming up is sent after its `connected` and
   `address changed`, not before.
 - The `sharedstore` example's coordinator refuses a reservation whose time is missing, too old or
-  more than an hour ahead, and its client gives up on a request after 10 seconds.
+  more than an hour ahead. Its client, given no HTTP client, uses its own with a 10 second limit, not
+  `http.DefaultClient`.
+- `ListenUDP` and `ListenTCP` return a nil socket with an error. Before, the socket was a non-nil
+  interface holding a nil pointer.
 
 ## v0.2.0 (2026-12-02)
 

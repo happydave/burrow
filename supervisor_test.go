@@ -255,9 +255,8 @@ func TestSupervisorDeadlineWakesAReaderInTheGap(t *testing.T) {
 	r := readOnce(pc)
 	time.Sleep(50 * time.Millisecond)
 	_ = pc.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-	if res := await(t, r, time.Second, "the waiting read after a new deadline"); !timedOut(res.err) {
-		t.Fatalf("read returned %+v, want a timeout", res)
-	}
+	wantDeadline(t, "a read waiting in the gap", "read", await(t, r, time.Second, "the waiting read after a new deadline").err)
+	wantDeadline(t, "a new read in the gap", "read", await(t, readOnce(pc), time.Second, "the read after its deadline").err)
 }
 
 func TestSupervisorSocketCloseInTheGap(t *testing.T) {
@@ -909,7 +908,8 @@ func TestSupervisorWriteAtTheEnd(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				cfg := walkConfig(srv, srv.Addr())
-				cfg.AdmissionStore = NewMemoryStore()
+				cfg.PushTimeout = 5 * time.Second
+				cfg.ConnectRetry = 20 * time.Millisecond
 				s, err := Supervise(ctx, cfg)
 				if err != nil {
 					t.Fatal(err)

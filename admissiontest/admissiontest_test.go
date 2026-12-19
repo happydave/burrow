@@ -148,6 +148,17 @@ func (h hidesEstablished) Records(ctx context.Context, domain string) ([]burrow.
 	return slices.DeleteFunc(rs, func(r burrow.AdmissionRecord) bool { return r.Outcome == burrow.OutcomeEstablished }), err
 }
 
+// ignoresNoWindow takes a policy with no window as one that never fills, as
+// a store that compares times itself would.
+type ignoresNoWindow struct{ burrow.AdmissionStore }
+
+func (s ignoresNoWindow) Reserve(ctx context.Context, domain, remote string, p burrow.AdmissionPolicy, now time.Time) (string, error) {
+	if p.Window <= 0 {
+		p = burrow.AdmissionPolicy{Limit: 1 << 30, Window: time.Hour}
+	}
+	return s.AdmissionStore.Reserve(ctx, domain, remote, p, now)
+}
+
 // TestSuiteRejectsWrongStores runs the suite on each store in a child
 // process, since a failing subtest would fail this test too, and reads
 // which cases failed. The memory store is the control.
@@ -165,6 +176,7 @@ func TestSuiteRejectsWrongStores(t *testing.T) {
 		"uncounted":         {func() func() burrow.AdmissionStore { return itself(&uncounted{}) }, "limit"},
 		"per-domain IDs":    {func() func() burrow.AdmissionStore { return itself(perDomain{&history{}}) }, "ids"},
 		"hides established": {func() func() burrow.AdmissionStore { return itself(hidesEstablished{burrow.NewMemoryStore()}) }, "complete"},
+		"ignores no window": {func() func() burrow.AdmissionStore { return itself(ignoresNoWindow{burrow.NewMemoryStore()}) }, "no_window"},
 		"per-handle IDs": {func() func() burrow.AdmissionStore {
 			h := &history{}
 			return func() burrow.AdmissionStore { return perHandle{h, new(int)} }

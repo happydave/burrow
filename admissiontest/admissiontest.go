@@ -54,6 +54,7 @@ var cases = []struct {
 	{"unknown outcome", unknownOutcomeCounts},
 	{"long window", longWindowIsKept},
 	{"widened window", decidesWithTheWindowGiven},
+	{"no window", refusesAPolicyWithNoWindow},
 }
 
 // policy is the cases' policy unless one says otherwise.
@@ -370,4 +371,14 @@ func decidesWithTheWindowGiven(t *testing.T, fresh func(*testing.T) func() burro
 	// fourth through.
 	fill(t, s, "d", policy, now.Add(-5*time.Hour), burrow.OutcomeRefused)
 	wantRefused(t, s, "d", burrow.AdmissionPolicy{Limit: 3, Window: 48 * time.Hour}, now)
+}
+
+func refusesAPolicyWithNoWindow(t *testing.T, fresh func(*testing.T) func() burrow.AdmissionStore) {
+	s := fresh(t)()
+	for _, w := range []time.Duration{0, -time.Second} {
+		wantRefused(t, s, "d", burrow.AdmissionPolicy{Limit: 3, Window: w}, time.Now())
+	}
+	if n := len(recordsOf(t, s, "d")); n != 0 {
+		t.Errorf("refused attempts left %d records, want none", n)
+	}
 }

@@ -18,7 +18,7 @@ func TestStopDuringAFirstPacket(t *testing.T) {
 	const rounds = 20
 	for range rounds {
 		s := start(t, Options{Push: push})
-		c, err := net.Dial("udp", s.Addr())
+		c, err := (&net.Dialer{}).DialContext(t.Context(), "udp", s.Addr())
 		if err != nil {
 			t.Fatal(err)
 		}
