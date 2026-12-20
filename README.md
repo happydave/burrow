@@ -5,7 +5,7 @@ using it connects to an OpenVPN server from an ordinary user process and gets a 
 through the tunnel: no root, no TUN device, no changes to the host's routing or DNS. Traffic runs
 through a userspace TCP/IP stack inside the process.
 
-**Status: v0.2.0.** It supports one server profile, described below. Versions
+**Status: v0.3.0.** It supports one server profile, described below. Versions
 before 1.0 may change the API; [CHANGELOG.md](CHANGELOG.md) lists what each release changes and its
 known limits.
 

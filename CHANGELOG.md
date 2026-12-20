@@ -2,9 +2,13 @@
 
 Versions before 1.0 may change the API.
 
-## Unreleased
+## v0.3.0 (2026-12-20)
 
-### Changed
+Fixes to the `Supervisor`, the `Redialer`, the admission guard and the sockets. Two matter most to a
+caller upgrading: an admission policy with no window is now an error, and AUTH_FAILED on a running
+tunnel now stops the reconnect loop. No exported name or signature changed.
+
+### Changed (breaking)
 
 - AUTH_FAILED on a running tunnel ends the `Redialer`, and so a `Supervisor`, as it already did
   during a connect. Before, burrow tried once more.
@@ -16,6 +20,9 @@ Versions before 1.0 may change the API.
 - `admissiontest` checks more, so a store that passed before may fail now. It requires every outcome
   to be in `Records`, IDs that differ across domains and handles, and a refusal of a policy with no
   positive window.
+
+### Changed
+
 - The `AdmissionStore` documentation states more of the contract: IDs are unique across domains, a
   policy with no positive window is refused, a `Reserve` canceled after it was recorded leaves a
   pending record, and a store bounds its own wait on a network.
